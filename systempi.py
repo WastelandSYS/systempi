@@ -11,6 +11,7 @@
 import argparse
 import fcntl
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -33,7 +34,7 @@ from pathlib import Path
 import psutil
 
 # Constants
-SYSTEMPI_VERSION = "2.2.0"
+SYSTEMPI_VERSION = "2.3.0"
 # Fallback thermal thresholds used when no model-specific profile is available.
 TEMP_WARNING = 60
 TEMP_CRITICAL = 75
@@ -63,6 +64,7 @@ REPO_REFRESH_FAILURE = "failure"
 REPO_REFRESH_BUSY = "busy"
 REPO_REFRESH_NEEDED = "refresh_needed"
 PROCESS_CHECK_INTERVAL = 5
+PROCESS_RANK_LIMIT = 5
 APT_DPKG_STATUS_PATH = Path("/var/lib/dpkg/status")
 APT_LISTS_PATH = Path("/var/lib/apt/lists")
 APT_SOURCES_LIST_PATH = Path("/etc/apt/sources.list")
@@ -318,6 +320,11 @@ class SystemState:
         self.last_top_cpu_process = "N/A"
         self.last_top_mem_process = "N/A"
         self.last_process_check = 0
+        self._doctor_processes = False
+        self._process_attempt_at = None
+        self._process_sample_at = None
+        self._process_sample_failed = False
+        self._process_rankings = ()
         self.pi_model = detect_pi_model()
         self.update_count = None
         self.updates_status = "Checking..."
@@ -1117,7 +1124,7 @@ def run_package_update_check(state):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-            timeout=15,
+            timeout=30,
             check=False,
         )
 
@@ -1603,6 +1610,17 @@ def terminal_title_sequences(variation):
     title = "SystemPi"
     return f"\033[22;0t\033]0;{title}\007", "\033[23;0t"
 
+def doctor_terminal_size():
+    # The live frame must fit the output TTY even if LINES/COLUMNS are stale.
+    try:
+        size = os.get_terminal_size(sys.stdout.fileno())
+        if size.columns > 0 and size.lines > 0:
+            return size
+    except (AttributeError, OSError, ValueError):
+        pass
+    return shutil.get_terminal_size((88, 24))
+
+
 class TerminalRenderer:
     def __init__(self, variation="balanced"):
         self.previous_lines = []
@@ -1631,12 +1649,19 @@ class TerminalRenderer:
             except (OSError, UnicodeError):
                 pass
 
-    def render(self, frame):
+    def render(self, frame, doctor_size=None):
         if not self.enabled:
             print(frame, flush=True)
             return
 
-        current_size = shutil.get_terminal_size((88, 24))
+        if doctor_size is None:
+            current_size = shutil.get_terminal_size((88, 24))
+        else:
+            current_size = doctor_terminal_size()
+            if current_size != doctor_size:
+                # Leave the just-resized terminal alone until the next frame.
+                self.last_terminal_size = None
+                return
         lines = frame.splitlines()
         output = []
 
@@ -2177,20 +2202,75 @@ def format_compact_uptime(uptime, width=None):
     return str(uptime)
 
 
-def doctor_dual_metric_row(left_label, left_value, right_label, right_value, width, left_ratio=0.5):
-    # Balanced two-column row for doctor mode: clean spacing first, then safe truncation.
-    inner_width = max(24, width - 4)
+def doctor_column_widths(width, left_ratio):
+    # Resolve the Insight split once, including its divider and gutter.
+    available = max(20, max(24, width - 4) - 5)
+    left_width = int(available * max(0.45, min(0.72, left_ratio)))
+    return left_width, available - left_width
 
-    if not right_label and not right_value:
+
+# Exact assessment text maps to a theme role and, where useful, a short display value.
+DOCTOR_INSIGHT_VALUES = {
+    "Cooling": {
+        "Thermals stable": ("green", ""),
+        "Warm but manageable": ("yellow", ""),
+        "Cooling struggling under load": ("yellow", "Cooling under strain"),
+        "Critical thermal pressure": ("red", "Critical heat"),
+        "Pi temperature unavailable": (None, "Temp unavailable"),
+    },
+    "Power": {
+        "Power delivery stable": ("green", ""),
+        "Frequency cap active": ("yellow", ""),
+        "Past power/throttle event detected": ("yellow", "Past power/throttle"),
+        "Active undervoltage detected": ("red", "Active undervoltage"),
+        "Active throttling detected": ("red", "Active throttling"),
+        "Power telemetry unavailable": (None, "Power data N/A"),
+    },
+    "Storage": {
+        "Storage pressure low": ("green", ""),
+        "Storage getting tight": ("yellow", ""),
+        "Heavy write activity detected": ("yellow", "Heavy write activity"),
+        "Critical free-space pressure": ("red", "Crit. low free space"),
+    },
+    "Workload": {
+        "Moderate mixed workload": (None, "Moderate mixed load"),
+        "Heavy CPU-bound workload": (None, "Heavy CPU-bound load"),
+        "Heavy disk I/O workload": (None, "Heavy disk I/O load"),
+        "Memory pressure workload": (None, "Memory pressure"),
+    },
+    "System": {
+        "Pi 3 Model B Plus [pi3]": (None, "Pi 3B+ [pi3]"),
+        "Pi 3 Model A Plus [pi3]": (None, "Pi 3A+ [pi3]"),
+    },
+}
+
+
+def doctor_dual_metric_row(left_label, left_value, right_label, right_value, width,
+                           column_widths, keep_divider=False, live=False, alert_color=None):
+    # Balanced two-column row for doctor mode: clean spacing first, then safe truncation.
+    if not right_label and not right_value and not keep_divider:
         left_content = f"{left_label:<9} {left_value}"
         return panel_line(truncate_display(left_content, width - 4), width)
     separator = f" {colorize(GLYPHS['vertical'], 'dim')} "
-    sep_width = len(strip_ansi(separator))
-    gutter = 2
-    available = max(20, inner_width - sep_width - gutter)
-    left_ratio = max(0.45, min(0.72, left_ratio))
-    left_width = int(available * left_ratio)
-    right_width = available - left_width
+    left_width, right_width = column_widths
+
+    if live:
+        def cell(label, value, cell_width):
+            prefix = f"{label:<9} "
+            space = cell_width - len(prefix)
+            if space <= 0:
+                return truncate_display(prefix + value, cell_width).ljust(cell_width)
+            role, short = DOCTOR_INSIGHT_VALUES.get(label, {}).get(value, (None, ""))
+            if label == "Alerts":
+                role = alert_color
+            if short and width + 2 >= 72 and len(value) > space:
+                value = short
+            visible = truncate_display(value, space)
+            padding = " " * (space - len(visible))
+            return prefix + (colorize(visible, role) if role and visible else visible) + padding
+
+        content = cell(left_label, left_value, left_width) + separator + cell(right_label, right_value, right_width)
+        return panel_line(truncate_display(content, width - 4), width)
 
     left_content = f"{left_label:<9} {left_value}"
     right_content = f"{right_label:<9} {right_value}"
@@ -2199,6 +2279,269 @@ def doctor_dual_metric_row(left_label, left_value, right_label, right_value, wid
 
     content = f"{left:<{left_width}}{separator}{right:<{right_width}}"
     return panel_line(truncate_display(content, width - 4), width)
+
+def doctor_insight_status(alerts, repo_status, width, column_widths):
+    critical = {"undervoltage", "throttling", "soft_temp_limit", "high_temp", "high_disk"}
+    alert_color = "red" if critical.intersection(alerts) else "yellow" if alerts else "green"
+    def alert_value(space):
+        summary = ", ".join(alerts[:3]) if alerts else "none"
+        if len(alerts) <= 3 and len(summary) <= space:
+            return summary
+        prefix = f"({len(alerts)}) "
+        return prefix + summary[:max(0, space - len(prefix) - 1)] + GLYPHS["ellipsis"]
+
+    left_width, right_width = column_widths
+    label_width = len(f"{'Alerts':<9} ")
+    min_alert_space = len("(9) undervoltage") + 1  # Include an ellipsis.
+    min_repo_space = len("99 cached, 999h old")
+    if (width + 2 >= 72 and len(repo_status) > right_width - label_width
+            and repo_status.endswith(" old") and ", " in repo_status):
+        # In a balanced pair, the cached count and age take priority over "old".
+        repo_status = repo_status[:-4]
+    # Base the split on space, not on whether an alert is currently active.
+    # Allow a count, warning text and ellipsis in the left column, and keep
+    # cached Repo status, including its age, intact in the right column.
+    if left_width - label_width >= min_alert_space and (
+        not repo_status or right_width - label_width >= max(min_repo_space, len(repo_status))
+    ):
+        return [doctor_dual_metric_row(
+            "Alerts", alert_value(left_width - label_width),
+            "Repo" if repo_status else "", repo_status, width,
+            column_widths, keep_divider=True, live=True, alert_color=alert_color,
+        )]
+
+    inner = width - 2
+    label = "Alerts "
+    value = truncate_display(alert_value(inner - len(label)), inner - len(label))
+    alert_line = label + colorize(value, alert_color) if value else label
+    repo_line = f"Repo {repo_status}" if repo_status else ""
+    if len(repo_line) > inner and repo_line.endswith(" old"):
+        # A cached count and its age still fit when the suffix won't.
+        repo_line = repo_line[:-4]
+    return [panel_line(truncate_display(text, inner), width)
+            for text in (alert_line, repo_line) if text]
+
+
+def process_name_for_display(name, width):
+    # Printable ASCII has one cell per character on all supported glyph sets.
+    safe = "".join(char if " " <= char <= "~" else "?" for char in name)
+    return truncate_display(safe.strip() or "unknown", width)
+
+
+def process_percent_text(value):
+    if value >= 1_000_000 or value < 0.1:
+        return f"{value:g}%"
+    return f"{value:.1f}%"
+
+
+def doctor_process_columns(state):
+    if state._process_sample_at is None:
+        return (((), "N/A"), ((), "N/A"))
+    if state._process_sample_failed:
+        age = max(0, int(time.monotonic() - state._process_sample_at))
+        if age < 60:
+            elapsed = f"{age}s"
+        elif age < 3600:
+            elapsed = f"{age // 60}m"
+        else:
+            elapsed = f"{age // 3600}h"
+        status = f"STALE ({elapsed})"
+        return tuple(
+            ((), "N/A" if not rows and previous in ("N/A", "Warming up") else status)
+            for rows, previous in state._process_rankings
+        )
+    return state._process_rankings
+
+
+def doctor_process_fields(column):
+    rows, _ = column
+    values = [(name, str(pid), process_percent_text(value)) for name, pid, value in rows]
+    pid_width = max([7] + [len(pid) for _, pid, _ in values])
+    value_width = max([6] + [len(text) for _, _, text in values])
+    return values, pid_width, value_width
+
+
+def doctor_process_table(fields, status, label, cell_width, limit, compact_header):
+    values, pid_width, value_width = fields
+    percent_header = f"{label} %"
+    name_width = cell_width - pid_width - value_width - 2
+    if name_width < len("Process"):
+        return None
+    heading = f"TOP {label}"
+    lines = [] if compact_header else [colorize(heading, "bold_cyan")]
+    name_header = heading if compact_header else "Process"
+    header = f"{name_header:<{name_width}} {'PID':>{pid_width}} {percent_header:>{value_width}}"
+    lines.append(colorize(header, "bold_cyan" if compact_header else "dim"))
+    for name, pid, text in values[:limit]:
+        safe_name = process_name_for_display(name, name_width)
+        lines.append(f"{safe_name:<{name_width}} {pid:>{pid_width}} {text:>{value_width}}")
+    if not values:
+        lines.append(truncate_display(status, cell_width))
+    lines.extend([""] * (limit + (1 if compact_header else 2) - len(lines)))
+    return lines
+
+
+def doctor_process_fallback(columns, width):
+    inner = width - 4
+    lines = []
+    for label, (rows, status) in zip(("CPU", "RAM"), columns):
+        label = f"Top {label}" if inner >= 32 else label
+        if rows:
+            name, pid, value = rows[0]
+            text = process_percent_text(value)
+            prefix = f"{label} 1/{PROCESS_RANK_LIMIT} "
+            suffix = f" {pid} {text}"
+            name_width = inner - len(prefix) - len(suffix)
+            if name_width < 2:
+                content = prefix + text
+            else:
+                content = prefix + process_name_for_display(name, name_width) + suffix
+        else:
+            content = f"{label} {status}"
+            if len(content) > inner and not status.startswith("STALE"):
+                short_status = {
+                    "No measured CPU load": "No measured",
+                    "No measured RAM use": "No measured",
+                }.get(status, status)
+                content = f"{label} {short_status}"
+        lines.append(panel_line(truncate_display(content, inner), width))
+    return lines
+
+
+def compact_process_summary(columns, inner, in_heading=False):
+    headings = ("DOCTOR INSIGHT ", "INSIGHT ", "") if in_heading else ("",)
+    cells = []
+    for label, (rows, status) in zip(("CPU", "RAM"), columns):
+        if rows:
+            name, pid, value = rows[0]
+            cells.append((label, name, str(pid), process_percent_text(value)))
+        else:
+            text = {"Warming up": "warm-up", "No measured CPU load": "unmeasured",
+                    "No measured RAM use": "unmeasured"}.get(status, status)
+            cells.append((label, None, "", text))
+
+    names = [process_name_for_display(name, max(7, len(name))) if name is not None else ""
+             for _, name, _, _ in cells]
+    separator = f" {GLYPHS['vertical']} "
+    prefix = f"1/{PROCESS_RANK_LIMIT} "
+
+    def named_summary(name_widths, show_pids):
+        parts = []
+        for index, (label, name, pid, text) in enumerate(cells):
+            if name is None:
+                parts.append(f"{label} {text}")
+            else:
+                shown = truncate_display(names[index], name_widths[index])
+                pid_text = f" {pid}" if show_pids[index] else ""
+                parts.append(f"{label} {shown}{pid_text} {text}")
+        return prefix + separator.join(parts)
+
+    if any(names):
+        full_widths = [len(name) for name in names]
+        # Keep full names and paired measurements first. Then try dropping a
+        # PID or clipping names, with a visible ellipsis, before a summary.
+        pid_options = ((True, True), (True, False), (False, True), (False, False))
+        for show_pids in pid_options:
+            summary = named_summary(full_widths, show_pids)
+            for heading in headings:
+                if len(heading + summary) <= inner:
+                    return heading + summary
+
+        for show_pids in pid_options:
+            name_widths = [min(2, length) for length in full_widths]
+            summary = named_summary(name_widths, show_pids)
+            spare = inner - len(summary)
+            if spare < 0:
+                continue
+            while spare and name_widths != full_widths:
+                for index, length in enumerate(full_widths):
+                    if spare and name_widths[index] < length:
+                        name_widths[index] += 1
+                        spare -= 1
+            return named_summary(name_widths, show_pids)
+
+    # These are statuses or leader percentages without names. Leave off the
+    # ranked-row count so this cannot be mistaken for a list of processes.
+    if cells[0][3] == cells[1][3] and cells[0][3].startswith("STALE"):
+        summary = f"CPU/RAM {cells[0][3]}"
+        if len(summary) <= inner:
+            return summary
+    for compact in (False, True):
+        parts = []
+        for label, _, _, text in cells:
+            if compact:
+                if text.startswith("STALE ("):
+                    text = "STALE " + text[7:-1]
+                elif text == "unmeasured":
+                    text = "unmeas."
+            parts.append(f"{label}{':' if compact else ' '}{text}")
+        summary = " ".join(parts)
+        for heading in headings:
+            if len(heading + summary) <= inner:
+                return heading + summary
+    return "CPU/RAM details off"
+
+
+def render_doctor_processes(columns, width, rows_available, insight_left_width):
+    inner = width - 4
+    if inner < 24:
+        return None
+    separator = f" {colorize(GLYPHS['vertical'], 'dim')} "
+    side_by_side = width + 2 >= 72
+
+    # Reserve the slots, divider, heading and caption before reading the
+    # rankings. A short or unavailable sample must not move the footer.
+    rows_per_list = (rows_available - 3) // (1 if side_by_side else 2)
+    compact_header = rows_per_list < PROCESS_RANK_LIMIT + 2
+    limit = min(PROCESS_RANK_LIMIT, rows_per_list - (1 if compact_header else 2))
+    if limit < 1:
+        return None
+    cpu_fields, ram_fields = map(doctor_process_fields, columns)
+    left_width = right_width = inner
+    if side_by_side:
+        available = inner - 3
+        left_width = available // 2
+        right_width = available - left_width
+        cpu_min = sum(cpu_fields[1:]) + len("Process") + 2
+        ram_min = sum(ram_fields[1:]) + len("Process") + 2
+        if left_width >= cpu_min and right_width >= ram_min:
+            # Retain the original layout when sharing the split would lose
+            # a header or measured field. The process table uses the gutter.
+            insight_right_width = available - insight_left_width
+            if insight_left_width >= cpu_min and insight_right_width >= ram_min:
+                left_width, right_width = insight_left_width, insight_right_width
+    cpu = doctor_process_table(cpu_fields, columns[0][1], "CPU", left_width, limit, compact_header)
+    ram = doctor_process_table(ram_fields, columns[1][1], "RAM", right_width, limit, compact_header)
+    if cpu is None or ram is None:
+        return None
+    if side_by_side:
+        body = [
+            left + " " * (left_width - len(strip_ansi(left))) + separator + right
+            for left, right in zip(cpu, ram)
+        ]
+    else:
+        body = cpu + ram
+    return [
+        divider(width),
+        section_title("TOP PROCESSES", width),
+        *(panel_line(row, width) for row in body),
+        doctor_process_caption(width, limit),
+    ]
+
+
+def doctor_process_caption(width, limit=PROCESS_RANK_LIMIT):
+    inner = width - 4
+    caption = f"Sample: {PROCESS_CHECK_INTERVAL}s | CPU 100% = one core"
+    if limit < PROCESS_RANK_LIMIT:
+        caption = f"Up to {limit}/{PROCESS_RANK_LIMIT} each | " + caption
+    if len(caption) > inner:
+        caption = f"{PROCESS_CHECK_INTERVAL}s | CPU 100%=1 core"
+        if limit < PROCESS_RANK_LIMIT:
+            caption = f"{limit}/{PROCESS_RANK_LIMIT} each | CPU 100%=1 core"
+        if len(caption) > inner:
+            caption = f"{limit}/{PROCESS_RANK_LIMIT} | 100%=1 CPU core"
+    return panel_line(colorize(truncate_display(caption, inner), "dim"), width)
+
 
 def detect_pi_model():
     model_path = Path("/proc/device-tree/model")
@@ -2376,8 +2719,11 @@ def render_compact_dashboard(lines, metrics, state, width, bar_width):
     lines.append(render_health_why_line(health_why_with_limit(metrics["health_why"], 2), width))
     lines.append(key_value_line(colorize("Profile ", "dim"), colorize("Compact monitoring", "dim"), width))
 
-def render_dashboard(metrics, state, view, refresh_interval):
-    terminal_width = shutil.get_terminal_size((88, 24)).columns
+def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None):
+    if terminal_size is None:
+        terminal_size = (doctor_terminal_size() if view.get("mode") == "doctor" and state._doctor_processes
+                         else shutil.get_terminal_size((88, 24)))
+    terminal_width, terminal_height = terminal_size
     compact = view["compact"] or terminal_width < 72
     if view.get("mode") == "minimal":
         max_width = 74
@@ -2596,7 +2942,6 @@ def render_dashboard(metrics, state, view, refresh_interval):
         metrics["updates_status"] = state.updates_status
         metrics["update_count"] = state.update_count
         lines.append(divider(width))
-        lines.append(section_title("DOCTOR INSIGHT", width))
         active_alerts = metrics.get("active_alerts", [])
         alert_text = ", ".join(active_alerts[:3]) if active_alerts else "none"
 
@@ -2606,37 +2951,70 @@ def render_dashboard(metrics, state, view, refresh_interval):
             repo_label = "Repo"
             repo_status = state.repo_check_monitor.get_status()
 
+        heading_index = len(lines)
+        lines.append(section_title("DOCTOR INSIGHT", width))
         doctor_pairs = [
             ("Cooling", metrics["cooling_status"], "Power", metrics["power_stability"]),
             ("Workload", metrics["workload_profile"], "Storage", metrics["storage_insight"]),
             ("System", f"{format_pi_model_display(metrics['pi_model'])} [{metrics['thermal_profile_name']}]", "Arch", metrics["architecture"]),
             ("RAM", f"{metrics['total_ram_gb']:.1f} GiB", "Updates", metrics["updates_status"]),
         ]
-        if state.repo_check_monitor:
+        if not state._doctor_processes and state.repo_check_monitor:
             doctor_pairs.extend([
                 ("Top CPU", metrics["top_cpu_process"], repo_label, repo_status),
                 ("Top RAM", metrics["top_mem_process"], "Alerts", alert_text),
             ])
-        else:
+        elif not state._doctor_processes:
             doctor_pairs.extend([
                 ("Top CPU", metrics["top_cpu_process"], "Alerts", alert_text),
                 ("Top RAM", metrics["top_mem_process"], "", ""),
             ])
-        two_column_pairs = [pair for pair in doctor_pairs if pair[2] or pair[3]]
-        left_lengths = [len(f"{label:<9} {value}") for label, value, _, _ in two_column_pairs]
-        right_lengths = [len(f"{label:<9} {value}") for _, _, label, value in two_column_pairs]
-        max_left = max(left_lengths) if left_lengths else 20
-        max_right = max(right_lengths) if right_lengths else 20
-        column_width = max(20, max(24, width - 4) - 5)
-        left_width = column_width // 2
-        right_width = column_width - left_width
-        if max_left > left_width and max_right < right_width:
-            left_width += min(max_left - left_width, right_width - max_right)
-        elif max_right > right_width and max_left < left_width:
-            left_width -= min(max_right - right_width, left_width - max_left)
-        dynamic_ratio = left_width / column_width
+        if state._doctor_processes and terminal_width >= 72:
+            column_widths = doctor_column_widths(width, 0.5)
+        else:
+            two_column_pairs = [pair for pair in doctor_pairs if pair[2] or pair[3]]
+            left_lengths = [len(f"{label:<9} {value}") for label, value, _, _ in two_column_pairs]
+            right_lengths = [len(f"{label:<9} {value}") for _, _, label, value in two_column_pairs]
+            max_left = max(left_lengths) if left_lengths else 20
+            max_right = max(right_lengths) if right_lengths else 20
+            column_width = max(20, max(24, width - 4) - 5)
+            left_width = column_width // 2
+            right_width = column_width - left_width
+            if max_left > left_width and max_right < right_width:
+                left_width += min(max_left - left_width, right_width - max_right)
+            elif max_right > right_width and max_left < left_width:
+                left_width -= min(max_right - right_width, left_width - max_left)
+            column_widths = doctor_column_widths(width, left_width / column_width)
         for left_label, left_value, right_label, right_value in doctor_pairs:
-            lines.append(doctor_dual_metric_row(left_label, left_value, right_label, right_value, width, left_ratio=dynamic_ratio))    
+            lines.append(doctor_dual_metric_row(
+                left_label, left_value, right_label, right_value, width,
+                column_widths, live=state._doctor_processes,
+            ))
+        if state._doctor_processes:
+            lines.extend(doctor_insight_status(active_alerts, repo_status, width, column_widths))
+            columns = doctor_process_columns(state)
+            # Reserve the bottom border and keep the original seven-line
+            # Insight budget when the pre-existing frame cannot fit.
+            available = terminal_height - len(lines) - 1
+            process_lines = render_doctor_processes(columns, width, available, column_widths[0])
+            fallback_room = max(available, heading_index + 7 - len(lines))
+            if process_lines is not None:
+                lines[heading_index - 1:heading_index - 1] = process_lines
+            elif fallback_room >= 2:
+                lines.extend(doctor_process_fallback(columns, width))
+                if available >= 3 and width >= 26:
+                    lines.append(doctor_process_caption(width, limit=1))
+            elif fallback_room == 1:
+                summary = compact_process_summary(columns, width - 2)
+                lines.append(panel_line(truncate_display(summary, width - 2), width))
+            else:
+                # Both status lines are needed. Put the compact process
+                # summary in the heading without growing the frame.
+                inner = width - 2
+                summary = compact_process_summary(columns, inner, in_heading=True)
+                lines[heading_index] = panel_line(
+                    colorize(truncate_display(summary, inner), "bold_cyan"), width
+                )
     lines.append(GLYPHS["bottom_left"] + GLYPHS["horizontal"] * width + GLYPHS["bottom_right"])
 
     return "\n".join(lines)
@@ -2649,6 +3027,86 @@ def format_uptime(seconds):
     if days > 0:
         return f"{days}d {hours}h {minutes}m {secs}s"
     return f"{hours}h {minutes}m {secs}s"
+
+def valid_process_percent(value, maximum=math.inf):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value) and 0 <= value <= maximum
+    except OverflowError:
+        return False
+
+
+def sample_doctor_processes(state, processes):
+    warmup = state._process_sample_at is None
+    cpu_rows, ram_rows = [], []
+    cpu_seen = ram_seen = False
+    cpu_winner = ram_winner = None
+
+    def keep_rank(heap, value, pid, name):
+        entry = (value, -pid, name)
+        if len(heap) < PROCESS_RANK_LIMIT:
+            heapq.heappush(heap, entry)
+        elif entry > heap[0]:
+            heapq.heapreplace(heap, entry)
+
+    for proc in processes:
+        try:
+            info = proc.info
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        name = info.get("name")
+        if not isinstance(name, str) or not name:
+            name = "unknown"
+        cpu, ram = info.get("cpu_percent"), info.get("memory_percent")
+        if valid_process_percent(cpu):
+            cpu_seen = True
+            if cpu > 0:
+                if cpu_winner is None or cpu > cpu_winner[0]:
+                    cpu_winner = (cpu, name)
+                if not warmup:
+                    keep_rank(cpu_rows, cpu, proc.pid, name)
+        ram_valid = valid_process_percent(ram, 100)
+        if ram_valid:
+            ram_seen = True
+            if ram > 0:
+                keep_rank(ram_rows, ram, proc.pid, name)
+        # Keep the shared legacy winner formatting and first-winner tie order.
+        legacy_ram = ram if ram_valid else 0.0
+        if ram_winner is None or legacy_ram > ram_winner[0]:
+            ram_winner = (legacy_ram, name)
+
+    def snapshot(heap):
+        return tuple((name, -pid, value) for value, pid, name in sorted(heap, reverse=True))
+
+    # Commit only once the iterator has completed. An interrupted walk leaves
+    # the previous complete sample and its age intact.
+    cpu_status = "Warming up" if warmup else "No measured CPU load"
+    if not cpu_seen:
+        cpu_status = "N/A"
+    state._process_rankings = (
+        (snapshot(cpu_rows), cpu_status),
+        (snapshot(ram_rows), "No measured RAM use" if ram_seen else "N/A"),
+    )
+    state._process_sample_at = time.monotonic()
+    state._process_sample_failed = False
+    if ram_winner:
+        state.last_top_mem_process = f"{ram_winner[1]} {ram_winner[0]:.1f}%"
+    if cpu_winner:
+        state.last_top_cpu_process = f"{cpu_winner[1]} {cpu_winner[0]:.1f}%"
+
+
+def refresh_doctor_processes(state):
+    now = time.monotonic()
+    last_attempt = state._process_attempt_at
+    if last_attempt is not None and now - last_attempt < PROCESS_CHECK_INTERVAL:
+        return
+    state._process_attempt_at = now
+    try:
+        sample_doctor_processes(state, psutil.process_iter(["name", "memory_percent", "cpu_percent"]))
+    except Exception:
+        state._process_sample_failed = True
+
 
 def collect_metrics(state, boot_time):
     temperature, frequency, throttle = state.pi_monitor.get_stats()
@@ -2711,7 +3169,11 @@ def collect_metrics(state, boot_time):
     top_cpu_process = state.last_top_cpu_process
     top_mem_process = state.last_top_mem_process
     now = time.time()
-    if now - state.last_process_check >= PROCESS_CHECK_INTERVAL:
+    if state._doctor_processes:
+        refresh_doctor_processes(state)
+        top_cpu_process = state.last_top_cpu_process
+        top_mem_process = state.last_top_mem_process
+    elif now - state.last_process_check >= PROCESS_CHECK_INTERVAL:
         try:
             mem_procs = []
             cpu_procs = []
@@ -2888,6 +3350,7 @@ def main():
         prepare_event_log(state)
 
     renderer = TerminalRenderer(view["mode"])
+    state._doctor_processes = view["mode"] == "doctor" and not args.once and renderer.enabled
 
     psutil.cpu_percent(interval=0.1, percpu=True)
     state.pi_monitor.wait_ready()
@@ -2902,11 +3365,13 @@ def main():
             if args.watch:
                 log_alert_events(state, metrics["active_alerts"])
             state.active_alerts = metrics["active_alerts"]
+            doctor_size = doctor_terminal_size() if state._doctor_processes else None
             frame = render_dashboard(
                 metrics,
                 state,
                 view=view,
                 refresh_interval=args.refresh,
+                terminal_size=doctor_size,
             )
 
             if args.once:
@@ -2914,7 +3379,7 @@ def main():
                 if args.export:
                     export_snapshot(metrics, args.export, args.output)
             else:
-                renderer.render(frame)
+                renderer.render(frame, doctor_size=doctor_size)
 
             if args.once:
                 break

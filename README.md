@@ -22,6 +22,7 @@ Real-time Raspberry Pi system monitoring dashboard for Linux terminals with live
 - Persistent alert event logging with watch/history support
 - Lightweight active alert detection for CPU, RAM, disk, temperature, and Pi power/throttle events
 - Raspberry Pi hardware intelligence with model/arch/RAM/top-process insight rows
+- Live Doctor mode with independent top-five CPU and RAM process rankings, PIDs, five-second sampling, and theme-aware health status colors
 - Doctor mode package update monitoring with responsive local APT state checks and optional repository freshness checks
 - Optional Raspberry Pi AI Hat+ / AI Hat+2 Hailo telemetry monitoring with NPU load, temperature, memory, and utilization metrics
 - 15 built-in themes including matrix, wasteland, ocean, raspberrypi, mono, amber, crt, vaulttec, synthwave, ice, biohazard, and more
@@ -40,7 +41,7 @@ Real-time Raspberry Pi system monitoring dashboard for Linux terminals with live
 | Balanced | Full monitoring dashboard |
 | Compact | Smaller terminal optimized |
 | Minimal | Essential-only clean mode |
-| Doctor | Diagnostic, alert, and update-monitoring mode |
+| Doctor | Diagnostic, process-ranking, alert, and update-monitoring mode |
 
 Each variation is designed for a different monitoring workflow — from lightweight minimal monitoring to deep diagnostic analysis.
 
@@ -57,7 +58,7 @@ systempi --variation balanced --theme raspberrypi
 ##### Note: `--variant` and `--var` may also be used as aliases for `--variation`.
 
 <p align="center">
-<img width="706" height="586" alt="SystempiBalancedRaspberrypi~" src="https://github.com/user-attachments/assets/1e008088-f26a-4a3e-8694-76b889102e95" />
+<img width="689" height="585" alt="SystempiBalancedRaspberrypi~" src="screenshots/SystemPi-BalancedRaspberrypi.png" />
 </p>
 
 ---
@@ -69,7 +70,7 @@ systempi --variation doctor --repo-check --theme vaulttec
 ```
 
 <p align="center">
-<img width="706" height="774" alt="SystempiDoctorVaulttec~" src="https://github.com/user-attachments/assets/7b23558b-e360-43ab-9d12-e86e41569972" />
+<img width="697" height="924" alt="SystempiDoctorVaulttec~" src="screenshots/SystemPi-DoctorVaulttec.png" />
 </p>
 
 ---
@@ -81,7 +82,7 @@ systempi --variation compact --theme crt
 ```
 
 <p align="center">
-<img width="626" height="332" alt="SystempiCompactCRT~" src="https://github.com/user-attachments/assets/e5aba316-2553-4177-8cec-0faf5f2bd667" />
+<img width="625" height="329" alt="SystempiCompactCRT~" src="screenshots/SystemPi-CompactCRT.png" />
 </p>
 
 ---
@@ -93,7 +94,7 @@ systempi --variation minimal --theme ice
 ```
 
 <p align="center">
-<img width="611" height="280" alt="SystempiMinimalICE~" src="https://github.com/user-attachments/assets/c22080c6-001a-4463-abb5-9483a9e37dcf" />
+<img width="611" height="278" alt="SystempiMinimalICE~" src="screenshots/SystemPi-MinimalICE.png" />
 </p>
 
 ---
@@ -104,8 +105,10 @@ systempi --variation minimal --theme ice
 systempi --variation balanced --theme wasteland
 ```
 
+Shown during a short four-core CPU stress test.
+
 <p align="center">
-<img width="706" height="589" alt="SystempiBalancedWasteland~" src="https://github.com/user-attachments/assets/ae35ed54-f916-4390-b546-b62632a5a33c" />
+<img width="698" height="585" alt="SystempiBalancedWasteland~" src="screenshots/SystemPi-BalancedWastelandStressed.png" />
 </p>
 
 ---
@@ -113,11 +116,13 @@ systempi --variation balanced --theme wasteland
 ## Biohazard Theme
 
 ```bash
-systempi --variation doctor --theme biohazard
+systempi --variation doctor --repo-check --theme biohazard
 ```
 
+Shown during a short four-core CPU stress test.
+
 <p align="center">
-<img width="706" height="775" alt="SystempiDoctorBiohazard~" src="https://github.com/user-attachments/assets/4d40afc9-7a13-4af7-a3ff-9e14b1e40191" />
+<img width="697" height="924" alt="SystempiDoctorBiohazard~" src="screenshots/SystemPi-DoctorBiohazard.png" />
 </p>
 
 ---
@@ -129,7 +134,7 @@ systempi --variation balanced --theme ocean
 ```
 
 <p align="center">
-<img width="706" height="588" alt="SystempiBalancedOcean~" src="https://github.com/user-attachments/assets/1efdbe21-60d8-4138-879f-1ed53718ec3c" />
+<img width="697" height="584" alt="SystempiBalancedOcean~" src="screenshots/SystemPi-BalancedOcean.png" />
 </p>
 
 ---
@@ -137,11 +142,11 @@ systempi --variation balanced --theme ocean
 ## Synthwave Theme
 
 ```bash
-systempi --variation doctor --theme synthwave
+systempi --variation doctor --repo-check --theme synthwave
 ```
 
 <p align="center">
-<img width="706" height="775" alt="SystempiDoctorSynthwave~" src="https://github.com/user-attachments/assets/6d7c0d8c-a576-45bf-bdff-d80885412213" />
+<img width="689" height="925" alt="SystempiDoctorSynthwave~" src="screenshots/SystemPi-DoctorSynthwave.png" />
 </p>
 
 ---
@@ -225,6 +230,8 @@ Doctor mode with optional repository freshness checking:
 ```bash
 systempi --variation doctor --repo-check
 ```
+
+Live interactive Doctor shows separate top CPU and RAM process lists (up to five each, depending on terminal size). CPU 100% represents one logical CPU core; RAM percentages represent system memory usage. Process rankings refresh every five seconds, with unavailable or stale samples labelled. Cooling, power, storage and alert assessments use the active theme’s health colors.
 
 Doctor mode refreshes its normal `Updates` count when local package state changes. The count still comes from `apt list --upgradable`; SystemPi only uses package-state changes as a trigger to ask APT again. This requires no sudo/root access and does not install, remove, or upgrade packages.
 
