@@ -9,7 +9,6 @@ SYSTEMPI_PACKAGE_STATE="$SYSTEMPI_LIB_DIR/installed-packages"
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SYSTEMPI_SCRIPT="$REPO_DIR/systempi.py"
 BASE_PACKAGES=(python3 python3-psutil)
-INSTALLED_BY_SYSTEMPI=()
 
 show_help() {
     cat <<HELP
@@ -44,13 +43,13 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-if [ ! -f "$SYSTEMPI_SCRIPT" ]; then
+if [[ -L $SYSTEMPI_SCRIPT || ! -f $SYSTEMPI_SCRIPT ]]; then
     echo "Error: systempi.py not found in: $REPO_DIR"
     echo "Run this installer from the SystemPi repository folder."
     exit 1
 fi
 
-if [ ! -f "$REPO_DIR/requirements.txt" ]; then
+if [[ -L $REPO_DIR/requirements.txt || ! -f $REPO_DIR/requirements.txt ]]; then
     echo "Error: requirements.txt not found in: $REPO_DIR"
     exit 1
 fi
@@ -79,45 +78,146 @@ package_installable() {
     [ -n "$candidate" ] && [ "$candidate" != "(none)" ]
 }
 
-install_packages() {
-    local package
-    local before=()
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
 
-    for package in "$@"; do
-        if package_installed "$package"; then
-            before+=("$package")
-        fi
-    done
+check_path() {
+    local path="$1" kind="$2" mode
+    [[ ! -L $path && -O $path ]] || die "Unsafe path: $path"
+    mode=$(stat -c %a -- "$path")
+    (( (8#$mode & 022) == 0 )) || die "Unsafe permissions: $path"
+    if [[ $kind == directory ]]; then
+        [[ -d $path ]] || die "Expected directory: $path"
+    else
+        [[ -f $path && $(stat -c %h -- "$path") == 1 ]] || die "Expected private regular file: $path"
+    fi
+}
 
-    apt-get install -y "$@"
-
-    for package in "$@"; do
-        if package_was_absent "$package" "${before[@]}" && package_installed "$package"; then
-            INSTALLED_BY_SYSTEMPI+=("$package")
-        fi
+check_parents() {
+    local path
+    for path in /usr/local /usr/local/bin /usr/local/lib; do
+        check_path "$path" directory
     done
 }
 
-package_installed() {
-    local package="$1"
+# Serialize both scripts on the same trusted parent, even on first install.
+lock_installation() {
+    check_parents
+    exec 9< /usr/local/lib
+    flock -n 9 || die "Another SystemPi installation or removal is running."
+    check_destinations
+}
+
+check_destinations() {
+    check_parents
+    if [[ -L $SYSTEMPI_LIB_DIR || -e $SYSTEMPI_LIB_DIR ]]; then
+        check_path "$SYSTEMPI_LIB_DIR" directory
+    fi
+    if [[ -L $SYSTEMPI_PACKAGE_STATE || -e $SYSTEMPI_PACKAGE_STATE ]]; then
+        check_path "$SYSTEMPI_PACKAGE_STATE" file
+    fi
+    if [[ -L $SYSTEMPI_INSTALLED_SCRIPT || -e $SYSTEMPI_INSTALLED_SCRIPT ]]; then
+        check_path "$SYSTEMPI_INSTALLED_SCRIPT" file
+        if ! grep -qx '# systempi' "$SYSTEMPI_INSTALLED_SCRIPT" ||
+           ! grep -q '^SYSTEMPI_VERSION = "' "$SYSTEMPI_INSTALLED_SCRIPT"; then
+            die "Unrecognized installed script: $SYSTEMPI_INSTALLED_SCRIPT"
+        fi
+    fi
+}
+
+# The old format is one direct package per line. Reject the whole record
+# before acting on any entry, including embedded NULs and incomplete lines.
+OWNED_PACKAGES=()
+load_record() {
+    local package size bytes=0
+    local -A seen=()
+    [[ -L $SYSTEMPI_PACKAGE_STATE || -e $SYSTEMPI_PACKAGE_STATE ]] || return 0
+    size=$(stat -c %s -- "$SYSTEMPI_PACKAGE_STATE")
+    (( size <= 4096 )) || die "Oversized package record"
+    while IFS= read -r package; do
+        bytes=$((bytes + ${#package} + 1))
+        case "$package" in
+            python3|python3-psutil|raspi-utils-core|raspi-utils-dt|raspberrypi-utils|libraspberrypi-bin)
+                if [[ ! ${seen[$package]+yes} ]]; then
+                    OWNED_PACKAGES+=("$package")
+                    seen[$package]=1
+                fi
+                ;;
+            *) die "Invalid package record: $SYSTEMPI_PACKAGE_STATE" ;;
+        esac
+    done < "$SYSTEMPI_PACKAGE_STATE"
+    (( bytes == size )) || die "Incomplete or binary package record"
+}
+
+record_tmp=""
+trap 'if [[ -n $record_tmp ]]; then rm -f -- "$record_tmp"; fi' EXIT
+save_record() {
+    check_destinations
+    record_tmp=$(mktemp "$SYSTEMPI_LIB_DIR/.installed-packages.XXXXXXXX")
+    if (( $# )); then
+        printf '%s\n' "$@" | LC_ALL=C sort -u > "$record_tmp"
+    fi
+    mv -T -- "$record_tmp" "$SYSTEMPI_PACKAGE_STATE" || die "Could not replace package record"
+    record_tmp=""
+}
+
+# dpkg-query exits 1 for an unknown package. Other failures and partial
+# package states must never be interpreted as absence.
+package_status() {
     local status
-
-    status="$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)"
-    [ "$status" = "install ok installed" ]
+    if status=$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null); then
+        case "$status" in
+            'install ok installed'|'hold ok installed') echo installed ;;
+            'unknown ok not-installed'|'purge ok not-installed'|'deinstall ok not-installed'|'deinstall ok config-files') echo absent ;;
+            *) return 1 ;;
+        esac
+    elif [[ $? == 1 && -z $status ]]; then
+        echo absent
+    else
+        return 1
+    fi
 }
 
-package_was_absent() {
-    local package="$1"
-    shift
-    local installed_before
+check_launcher() {
+    local target
+    if [[ -L $SYSTEMPI_BIN ]]; then
+        # A sentinel preserves trailing newlines in ambiguous link targets.
+        target=$(readlink -n -- "$SYSTEMPI_BIN" && printf .)
+        if [[ $target == "$SYSTEMPI_INSTALLED_SCRIPT." && -f $SYSTEMPI_INSTALLED_SCRIPT ]]; then
+            launcher=current
+        elif [[ $target == "$SYSTEMPI_SCRIPT." && -f $SYSTEMPI_SCRIPT ]]; then
+            launcher=legacy
+        else
+            die "Unrecognized or broken launcher: $SYSTEMPI_BIN"
+        fi
+    elif [[ -e $SYSTEMPI_BIN ]]; then
+        die "Refusing to replace existing launcher: $SYSTEMPI_BIN"
+    else
+        launcher=absent
+    fi
+}
 
-    for installed_before in "$@"; do
-        if [ "$installed_before" = "$package" ]; then
-            return 1
+install_packages() {
+    local package status
+    local absent=()
+    for package in "$@"; do
+        status=$(package_status "$package") || die "Cannot verify prior state of $package"
+        if [[ $status == absent ]]; then
+            absent+=("$package")
         fi
     done
 
-    return 0
+    apt-get install -y --no-remove "$@"
+
+    for package in "$@"; do
+        status=$(package_status "$package") || die "Cannot verify installation of $package"
+        [[ $status == installed ]] || die "Package was not installed: $package"
+    done
+    # Persist each verified transaction before a later, independent one can fail.
+    OWNED_PACKAGES+=("${absent[@]}")
+    save_record "${OWNED_PACKAGES[@]}"
 }
 
 install_raspberry_pi_tools() {
@@ -158,6 +258,13 @@ install_python_requirements() {
     exit 1
 }
 
+lock_installation
+check_launcher
+load_record
+if [[ ! -d $SYSTEMPI_LIB_DIR ]]; then
+    install -d -m 755 "$SYSTEMPI_LIB_DIR"
+fi
+
 apt-get update
 install_packages "${BASE_PACKAGES[@]}"
 
@@ -169,15 +276,15 @@ fi
 
 install_python_requirements
 
-install -d -m 755 "$SYSTEMPI_LIB_DIR"
-install -m 755 "$SYSTEMPI_SCRIPT" "$SYSTEMPI_INSTALLED_SCRIPT"
-if [ "${#INSTALLED_BY_SYSTEMPI[@]}" -gt 0 ]; then
-    printf '%s\n' "${INSTALLED_BY_SYSTEMPI[@]}" | sort -u > "$SYSTEMPI_PACKAGE_STATE"
-else
-    : > "$SYSTEMPI_PACKAGE_STATE"
-fi
-chmod 644 "$SYSTEMPI_PACKAGE_STATE"
-ln -sf "$SYSTEMPI_INSTALLED_SCRIPT" "$SYSTEMPI_BIN"
+check_destinations
+check_launcher
+install -T -m 755 "$SYSTEMPI_SCRIPT" "$SYSTEMPI_INSTALLED_SCRIPT"
+check_launcher
+case "$launcher" in
+    current) ;;  # Leave a valid launcher untouched.
+    legacy) ln -sTf -- "$SYSTEMPI_INSTALLED_SCRIPT" "$SYSTEMPI_BIN" ;;
+    absent) ln -sT -- "$SYSTEMPI_INSTALLED_SCRIPT" "$SYSTEMPI_BIN" ;;
+esac
 
 echo
 echo "Installation complete!"

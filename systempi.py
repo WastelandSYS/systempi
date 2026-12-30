@@ -27,6 +27,7 @@ import termios
 import threading
 import time
 import tty
+import unicodedata
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,7 +35,7 @@ from pathlib import Path
 import psutil
 
 # Constants
-SYSTEMPI_VERSION = "2.3.0"
+SYSTEMPI_VERSION = "2.3.1"
 # Fallback thermal thresholds used when no model-specific profile is available.
 TEMP_WARNING = 60
 TEMP_CRITICAL = 75
@@ -52,6 +53,7 @@ PI_THERMAL_PROFILES = {
 }
 CPU_THRESHOLD_LOW = 60
 CPU_THRESHOLD_MEDIUM = 85
+HEAVY_DISK_WRITE_KIB = 1024
 RESET = "\033[0m"
 UPDATE_CHECK_INTERVAL = 300
 UPDATE_STATE_PROBE_INTERVAL = 5.0
@@ -295,17 +297,13 @@ def configure_glyphs(mode="auto"):
 
 class SystemState:
     def __init__(self, interface=None, refresh_interval=1.0, repo_check=False):
-        self.prev_sent = 0
-        self.prev_recv = 0
-        self.prev_disk_read = 0
-        self.prev_disk_write = 0
+        self.net_sample = None
+        self.disk_sample = None
         self.health_history = deque(maxlen=60)
         self.health_total = 0.0
         self.health_sample_count = 0
         self.network_interface = interface
         self.interface_locked = interface is not None
-        self.last_net_time = time.time()
-        self.last_disk_time = time.time()
         self.throttle_occurred_latch = False
         self.history = {
             "cpu": deque(maxlen=60),
@@ -443,16 +441,42 @@ def iter_source_config_files(
 
 def signed_by_paths_from_text(text):
     paths = set()
+    field = None
+    values = []
+
+    def add_deb822_field():
+        if field == "signed-by" and not any(
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----" in value for value in values
+        ):
+            paths.update(Path(token) for value in values
+                         for token in value.split() if token.startswith("/"))
+
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped.lower().startswith("signed-by:"):
-            for token in stripped.split(":", 1)[1].split():
-                if token.startswith("/"):
-                    paths.add(Path(token))
-        for match in re.finditer(r"(?i)signed-by=([^\]\s]+)", stripped):
-            value = match.group(1).strip()
-            if value.startswith("/"):
-                paths.add(Path(value))
+        if stripped.startswith("#"):
+            continue
+        if stripped and line[0].isspace() and field is not None:
+            if field == "signed-by":
+                values.append(stripped)
+            continue
+
+        add_deb822_field()
+        field, values = None, []
+        match = re.fullmatch(r"([^\s:#]+):[ \t]*(.*)", line)
+        if match:
+            field = match[1].lower()
+            if field == "signed-by":
+                values.append(match[2])
+            continue
+
+        match = re.match(r"deb(?:-src)?\s+\[([^\]]*)\](?:\s|$)", stripped.split("#", 1)[0])
+        if match:
+            for option in match[1].split():
+                key, equals, value = option.partition("=")
+                if equals and key.lower() == "signed-by":
+                    paths.update(Path(token) for token in value.split(",") if token.startswith("/"))
+
+    add_deb822_field()
     return paths
 
 
@@ -506,7 +530,7 @@ def parse_utc_timestamp(value):
         if parsed.tzinfo is None:
             return None
         return parsed.astimezone(timezone.utc)
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -537,15 +561,19 @@ def load_repo_result(generation_path):
     try:
         with open(generation_path / "result.json", "r", encoding="utf-8") as fh:
             payload = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
 
-    if payload.get("schema") != 1:
+    if not isinstance(payload, dict):
+        return None
+    schema = payload.get("schema")
+    if type(schema) is not int or schema != 1:
         return None
     count = payload.get("update_count")
-    if not isinstance(count, int) or count < 0:
+    if type(count) is not int or count < 0:
         return None
-    if parse_utc_timestamp(payload.get("success_utc", "")) is None:
+    success_utc = payload.get("success_utc")
+    if not isinstance(success_utc, str) or parse_utc_timestamp(success_utc) is None:
         return None
     signature = payload.get("source_signature")
     architectures = payload.get("architectures")
@@ -679,27 +707,58 @@ def repo_apt_list_command(generation_path):
     return ["apt"] + repo_apt_options(generation_path) + ["list", "--upgradable"]
 
 
+def repo_group_is_owned(proc):
+    # Auto-reaping or a custom SIGCHLD handler may release the child PID.
+    if proc.returncode is not None or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        return False
+    try:
+        # This worker is the sole waiter. Keep the child PID reserved even
+        # when the leader exits before its helpers close their inherited pipes.
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except OSError:
+        return False
+    return True
+
+
 def terminate_process_group(proc):
+    if not repo_group_is_owned(proc):
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         return
     except OSError:
-        try:
-            proc.terminate()
-        except OSError:
-            return
-    try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
+        pass
+
+    # Neither poll nor wait here: reaping an exited leader could let another
+    # group reuse this ID before escalation.
+    time.sleep(0.4)
+    if repo_group_is_owned(proc):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
+            pass
+
+
+def finish_repo_process(proc):
+    terminate_process_group(proc)
+    try:
+        return proc.communicate(timeout=0.6)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        # An escaped helper or uninterruptible process may still hold a pipe.
+        return "", ""
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None and not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if proc.returncode is None:
             try:
-                proc.kill()
-            except OSError:
+                proc.wait(timeout=0.4)
+            except (subprocess.TimeoutExpired, OSError):
                 pass
-        proc.wait()
 
 
 def run_repo_process(args, stop_event, timeout):
@@ -711,23 +770,28 @@ def run_repo_process(args, stop_event, timeout):
         start_new_session=True,
     )
     deadline = time.monotonic() + timeout
-    timed_out = False
-    cancelled = False
     while True:
+        cancelled = stop_event.is_set()
+        remaining = deadline - time.monotonic()
+        timed_out = not cancelled and remaining <= 0
+        if cancelled or timed_out:
+            stdout, stderr = finish_repo_process(proc)
+            return proc.returncode or 1, stdout, stderr, timed_out, cancelled
+
         try:
-            stdout, stderr = proc.communicate(timeout=0.2)
-            return proc.returncode, stdout, stderr, timed_out, cancelled
+            stdout, stderr = proc.communicate(timeout=min(0.2, remaining))
         except subprocess.TimeoutExpired:
-            if stop_event.is_set():
-                cancelled = True
-                terminate_process_group(proc)
-                stdout, stderr = proc.communicate()
-                return proc.returncode, stdout, stderr, timed_out, cancelled
-            if time.monotonic() >= deadline:
-                timed_out = True
-                terminate_process_group(proc)
-                stdout, stderr = proc.communicate()
-                return proc.returncode, stdout, stderr, timed_out, cancelled
+            continue
+        except (OSError, ValueError):
+            finish_repo_process(proc)
+            raise
+
+        # A completed child may have been reaped by communicate. Apply the
+        # deadline and stop flag without signalling its old process group.
+        cancelled = stop_event.is_set()
+        timed_out = not cancelled and time.monotonic() >= deadline
+        return (proc.returncode or int(cancelled or timed_out),
+                stdout, stderr, timed_out, cancelled)
 
 
 class RepoCheckMonitor:
@@ -788,8 +852,7 @@ class RepoCheckMonitor:
         return result
 
     def start(self):
-        self.cache_root.mkdir(parents=True, exist_ok=True)
-        (self.cache_root / "generations").mkdir(parents=True, exist_ok=True)
+        # The worker creates the private cache under its normal retry policy.
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -799,7 +862,7 @@ class RepoCheckMonitor:
                 return "Checking..."
             if self._count is None:
                 return self._status
-            if self._had_failure:
+            if self._had_failure or self._local_recount_requested:
                 return repo_cached_status(self._count, self._success_utc)
             parsed = parse_utc_timestamp(self._success_utc)
             if parsed is not None:
@@ -821,14 +884,14 @@ class RepoCheckMonitor:
 
     def _run(self):
         next_refresh_at = time.monotonic()
-        next_recount_at = None
+        next_recount_at = next_refresh_at
+        busy_retry = min(REPO_CHECK_BUSY_RETRY_INTERVAL, self.retry_interval)
         while not self._stop.is_set():
             now = time.monotonic()
-            wake_at = next_refresh_at
             with self._lock:
-                recount_requested = self._local_recount_requested
-            if recount_requested:
-                wake_at = min(wake_at, next_recount_at or now)
+                wake_at = next_refresh_at
+                if self._local_recount_requested:
+                    wake_at = min(wake_at, next_recount_at)
 
             self._wake.wait(max(0, wake_at - now))
             self._wake.clear()
@@ -836,49 +899,53 @@ class RepoCheckMonitor:
                 break
 
             now = time.monotonic()
-            if now >= next_refresh_at:
-                with self._lock:
-                    self._refreshing = True
-                    self._local_recount_requested = False
-                    if self._count is None:
-                        self._status = "Checking..."
-                result = self._refresh_once()
-                with self._lock:
-                    self._refreshing = False
-                    if result == REPO_REFRESH_SUCCESS:
-                        self._had_failure = False
-                        next_refresh_at = time.monotonic() + self.interval
-                    elif result == REPO_REFRESH_BUSY:
-                        next_refresh_at = time.monotonic() + min(REPO_CHECK_BUSY_RETRY_INTERVAL, self.retry_interval)
-                    else:
-                        self._had_failure = True
-                        if self._count is None:
-                            self._status = "Check failed"
-                        next_refresh_at = time.monotonic() + self.retry_interval
-                next_recount_at = None
-                continue
-
+            full_refresh = now >= next_refresh_at
             with self._lock:
-                recount_requested = self._local_recount_requested
-                if recount_requested:
-                    self._local_recount_requested = False
+                pending = self._local_recount_requested
+                if not full_refresh and not (pending and now >= next_recount_at):
+                    continue
+                # Consume only the work this attempt can satisfy. New requests
+                # raised during the operation remain set for the next pass.
+                self._local_recount_requested = False
+                self._refreshing = True
 
-            if recount_requested and (next_recount_at is None or now >= next_recount_at):
-                with self._lock:
-                    self._refreshing = True
-                result = self._recount_current_generation()
-                with self._lock:
-                    self._refreshing = False
-                    if result == REPO_REFRESH_BUSY:
-                        self._local_recount_requested = True
-                if result == REPO_REFRESH_BUSY:
-                    next_recount_at = time.monotonic() + min(REPO_CHECK_BUSY_RETRY_INTERVAL, self.retry_interval)
-                elif result == REPO_REFRESH_NEEDED:
-                    next_refresh_at = time.monotonic()
-                    next_recount_at = None
-                    self._wake.set()
+            try:
+                if full_refresh:
+                    result = self._refresh_once()
                 else:
-                    next_recount_at = None
+                    result = self._recount_current_generation()
+            except OSError:
+                result = REPO_REFRESH_FAILURE
+
+            now = time.monotonic()
+            with self._lock:
+                self._refreshing = False
+                if result == REPO_REFRESH_SUCCESS:
+                    next_recount_at = now
+                    if full_refresh:
+                        self._had_failure = False
+                        next_refresh_at = now + self.interval
+                    continue
+
+                # Restore consumed work on unsuccessful full refreshes.
+                # Failed or busy recounts always have an outstanding request.
+                self._local_recount_requested |= pending
+                if result == REPO_REFRESH_NEEDED:
+                    next_refresh_at = now
+                    # Only a successful full refresh can satisfy recount work
+                    # against the new configuration.
+                    next_recount_at = math.inf
+                    continue
+
+                delay = busy_retry if result == REPO_REFRESH_BUSY else self.retry_interval
+                if full_refresh:
+                    next_refresh_at = now + delay
+                    if result == REPO_REFRESH_FAILURE:
+                        self._had_failure = True
+                else:
+                    next_recount_at = now + delay
+                if result == REPO_REFRESH_FAILURE and self._count is None:
+                    self._status = "Check failed"
 
     def _acquire_refresh_lock(self):
         self.cache_root.mkdir(parents=True, exist_ok=True)
@@ -888,6 +955,9 @@ class RepoCheckMonitor:
         except BlockingIOError:
             lock_file.close()
             return None
+        except OSError:
+            lock_file.close()
+            raise
         return lock_file
 
     def _recount_current_generation(self):
@@ -900,11 +970,11 @@ class RepoCheckMonitor:
 
         try:
             generation_path = current_generation_path(self.cache_root)
-            if generation_path is None:
-                return REPO_REFRESH_FAILURE
-
-            result = load_repo_result(generation_path)
+            result = load_repo_result(generation_path) if generation_path is not None else None
             if not result:
+                with self._lock:
+                    self._count = None
+                    self._success_utc = None
                 return REPO_REFRESH_FAILURE
 
             architectures = determine_relevant_apt_architectures()
@@ -912,17 +982,17 @@ class RepoCheckMonitor:
             if not source_signature:
                 return REPO_REFRESH_FAILURE
 
-            if (
-                result["source_signature"] != source_signature
-                or result["architectures"] != architectures
-            ):
-                with self._lock:
+            generation_matches = (
+                result["source_signature"] == source_signature
+                and result["architectures"] == architectures
+            )
+            with self._lock:
+                if (not generation_matches or self._source_signature != source_signature
+                        or self._architectures != architectures):
                     self._count = None
                     self._success_utc = None
-                    self._had_failure = False
                     self._status = "Checking..."
-                    self._architectures = architectures
-                    self._source_signature = source_signature
+            if not generation_matches:
                 return REPO_REFRESH_NEEDED
 
             list_rc, stdout, _, timed_out, cancelled = self.command_runner(
@@ -951,10 +1021,7 @@ class RepoCheckMonitor:
         except Exception:
             return REPO_REFRESH_FAILURE
         finally:
-            try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            finally:
-                lock_file.close()
+            lock_file.close()  # Closing the sole descriptor releases flock.
 
     def _refresh_once(self):
         if shutil.which("apt-get") is None or shutil.which("apt") is None:
@@ -966,8 +1033,8 @@ class RepoCheckMonitor:
 
         generation_path = None
         generation_finalized = False
-        previous_path = current_generation_path(self.cache_root)
         try:
+            previous_path = current_generation_path(self.cache_root)
             architectures = determine_relevant_apt_architectures()
             source_signature = source_configuration_signature(architectures)
             if not source_signature:
@@ -984,7 +1051,6 @@ class RepoCheckMonitor:
                 if config_changed:
                     self._count = None
                     self._success_utc = None
-                    self._had_failure = False
                     self._status = "Checking..."
                 self._architectures = architectures
                 self._source_signature = source_signature
@@ -1049,11 +1115,10 @@ class RepoCheckMonitor:
             return REPO_REFRESH_FAILURE
         finally:
             try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                if generation_path is not None and not generation_finalized:
+                    shutil.rmtree(generation_path, ignore_errors=True)
             finally:
                 lock_file.close()
-            if generation_path is not None and not generation_finalized:
-                shutil.rmtree(generation_path, ignore_errors=True)
 
     def _switch_current_generation(self, generation_path):
         relative_target = Path("generations") / generation_path.name
@@ -1100,6 +1165,8 @@ def run_vcgencmd(args, stop_event=None):
                 time.sleep(0.05)
 
         stdout, _ = proc.communicate()
+        if proc.returncode != 0 or (stop_event is not None and stop_event.is_set()):
+            return None
         return stdout.strip()
     except Exception:
         if proc is not None and proc.poll() is None:
@@ -1242,11 +1309,16 @@ class HailoMonitor:
             buf = b""
             while not self._stop.is_set():
                 ready, _, _ = select.select([master], [], [], 0.2)
+                # The monitor can exit while a descendant still holds the PTY.
+                if proc.poll() is not None:
+                    break
                 if not ready:
                     continue
                 try:
                     chunk = os.read(master, 4096)
                 except OSError:
+                    break
+                if not chunk:
                     break
                 buf += chunk
                 # Strip ANSI escape sequences and scan completed lines
@@ -1266,11 +1338,17 @@ class HailoMonitor:
                             "temp_c":      float(m.group(6)),
                             "voltage_mv":  int(m.group(7)),
                         }
+                        if not all(math.isfinite(value) for value in stats.values()):
+                            return
                         with self._lock:
-                            self._stats = stats
+                            if not self._stop.is_set():
+                                self._stats = stats
         except Exception:
             pass
         finally:
+            # Invalidate before waiting for the child, even on EOF or a parse error.
+            with self._lock:
+                self._stats = None
             if slave is not None:
                 try:
                     os.close(slave)
@@ -1305,6 +1383,8 @@ class HailoMonitor:
 
     def stop(self):
         self._stop.set()
+        with self._lock:
+            self._stats = None
         if self._thread:
             self._thread.join(timeout=3)
 
@@ -1322,20 +1402,25 @@ def get_pi_stats(stop_event=None):
     frequency = None
     throttle = None
 
-    try:
-        temperature = float(temp_out.split('=')[1].replace("'C", "").strip())
-    except (AttributeError, IndexError, TypeError, ValueError):
-        pass
+    match = re.fullmatch(r"temp=([+-]?[0-9]+(?:\.[0-9]+)?)'C", temp_out or "")
+    if match:
+        value = float(match.group(1))
+        if math.isfinite(value):
+            temperature = value
 
-    try:
-        frequency = int(freq_out.split("=")[1])
-    except (AttributeError, IndexError, TypeError, ValueError):
-        pass
+    match = re.fullmatch(r"frequency\([0-9]+\)=([0-9]+)", freq_out or "")
+    if match:
+        try:
+            value = int(match.group(1))
+            # The dashboard converts Hz to floating-point MHz.
+            if math.isfinite(value / 1_000_000):
+                frequency = value
+        except (ValueError, OverflowError):
+            pass
 
-    try:
-        parts = throttle_out.split("=")
-        value = int(parts[1], 16)
-
+    match = re.fullmatch(r"throttled=0[xX]([0-9a-fA-F]+)", throttle_out or "")
+    if match:
+        value = int(match.group(1), 16)
         throttle = {
             "undervoltage": bool(value & 0x1),
             "freq_capped": bool(value & 0x2),
@@ -1346,8 +1431,6 @@ def get_pi_stats(stop_event=None):
             "throttling_occurred": bool(value & 0x40000),
             "soft_temp_limit_occurred": bool(value & 0x80000),
         }
-    except (AttributeError, IndexError, TypeError, ValueError):
-        pass
 
     return temperature, frequency, throttle
 
@@ -1432,6 +1515,17 @@ class PiMonitor:
         if self._thread:
             self._thread.join(timeout=1)
 
+def counter_rates(previous, current):
+    if previous is None:
+        return 0.0, 0.0
+    elapsed = current[0] - previous[0]
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        return 0.0, 0.0
+    # The caller has already saved the new baseline, including any reset.
+    return (max(0, current[1] - previous[1]) / 1024 / elapsed,
+            max(0, current[2] - previous[2]) / 1024 / elapsed)
+
+
 def get_network_usage(state):
     try:
         net = psutil.net_io_counters(pernic=True)
@@ -1439,6 +1533,7 @@ def get_network_usage(state):
 
         if state.interface_locked:
             if state.network_interface not in net:
+                state.net_sample = None
                 return 0.0, 0.0
             stats = net[state.network_interface]
         else:
@@ -1455,78 +1550,35 @@ def get_network_usage(state):
             if not state.network_interface or state.network_interface not in net:
                 candidates = [(iface, s.bytes_sent + s.bytes_recv) for iface, s in net.items() if iface != "lo"]
                 if not candidates:
+                    state.net_sample = None
                     return 0.0, 0.0
 
                 state.network_interface = max(candidates, key=lambda x: x[1])[0]
 
             stats = net[state.network_interface]
 
-        if state.network_interface != previous_interface:
-            state.prev_sent = stats.bytes_sent
-            state.prev_recv = stats.bytes_recv
-            state.last_net_time = time.time()
-            return 0.0, 0.0
-
-        if state.prev_sent == 0 and state.prev_recv == 0:
-            state.prev_sent = stats.bytes_sent
-            state.prev_recv = stats.bytes_recv
-            state.last_net_time = time.time()
-            return 0.0, 0.0
-
-        current_time = time.time()
-        elapsed = current_time - state.last_net_time
-
-        if elapsed <= 0:
-            return 0.0, 0.0
-
-        sent_delta = max(0, stats.bytes_sent - state.prev_sent)
-        recv_delta = max(0, stats.bytes_recv - state.prev_recv)
-
-        sent = sent_delta / 1024 / elapsed
-        recv = recv_delta / 1024 / elapsed
-
-        state.prev_sent = stats.bytes_sent
-        state.prev_recv = stats.bytes_recv
-        state.last_net_time = current_time
-
-        return sent, recv
-
+        previous = state.net_sample if state.network_interface == previous_interface else None
+        state.net_sample = (time.monotonic(), stats.bytes_sent, stats.bytes_recv)
+        return counter_rates(previous, state.net_sample)
     except Exception:
+        state.net_sample = None
         return 0.0, 0.0
+
 
 def get_disk_io(state):
     try:
         stats = psutil.disk_io_counters()
-
         if not stats:
+            state.disk_sample = None
             return 0.0, 0.0
 
-        if state.prev_disk_read == 0 and state.prev_disk_write == 0:
-            state.prev_disk_read = stats.read_bytes
-            state.prev_disk_write = stats.write_bytes
-            state.last_disk_time = time.time()
-            return 0.0, 0.0
-
-        current_time = time.time()
-        elapsed = current_time - state.last_disk_time
-
-        if elapsed <= 0:
-            return 0.0, 0.0
-
-        read_delta = max(0, stats.read_bytes - state.prev_disk_read)
-        write_delta = max(0, stats.write_bytes - state.prev_disk_write)
-
-        read = read_delta / 1024 / elapsed
-        write = write_delta / 1024 / elapsed
-
-        state.prev_disk_read = stats.read_bytes
-        state.prev_disk_write = stats.write_bytes
-        state.last_disk_time = current_time
-
-        return read, write
-
+        previous = state.disk_sample
+        state.disk_sample = (time.monotonic(), stats.read_bytes, stats.write_bytes)
+        return counter_rates(previous, state.disk_sample)
     except Exception:
+        state.disk_sample = None
         return 0.0, 0.0
+
 
 def get_system_load_average():
     try:
@@ -1610,7 +1662,7 @@ def terminal_title_sequences(variation):
     title = "SystemPi"
     return f"\033[22;0t\033]0;{title}\007", "\033[23;0t"
 
-def doctor_terminal_size():
+def live_terminal_size():
     # The live frame must fit the output TTY even if LINES/COLUMNS are stale.
     try:
         size = os.get_terminal_size(sys.stdout.fileno())
@@ -1621,9 +1673,122 @@ def doctor_terminal_size():
     return shutil.get_terminal_size((88, 24))
 
 
+def terminal_line_fits(line, columns):
+    plain = strip_ansi(line)
+    if plain.isascii():
+        return len(plain) <= columns and (not plain or plain.isprintable())
+
+    # Match the existing one-cell box, bar and sparkline glyphs. Count wide
+    # characters in other text and reject controls that could move the cursor.
+    width = 0
+    for char in plain:
+        category = unicodedata.category(char)
+        if category.startswith("C"):
+            return False
+        if category not in ("Mn", "Me"):
+            width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if width > columns:
+            return False
+    return True
+
+
+def terminal_too_small(size, variation, alerts, repo_monitor=None):
+    columns, rows = size
+    if columns <= 0 or rows <= 0:
+        return []
+
+    # Order the available space by active severity, then usability and detail.
+    labels = {
+        "undervoltage": "Undervoltage",
+        "throttling": "Throttling",
+        "high_temp": "High temperature",
+        "high_disk": "Disk nearly full",
+        "soft_temp_limit": "Soft temp limit",
+        "frequency_capped": "Frequency capped",
+        "high_cpu": "High CPU",
+        "high_ram": "High RAM",
+        "heavy_disk_write": "Heavy disk writes",
+    }
+    critical = {"undervoltage", "throttling", "high_temp", "high_disk"}
+    names = [label for key, label in labels.items() if key in alerts]
+    names.extend("Other alert" for key in alerts if key not in labels)
+    warning_role = "red" if critical.intersection(alerts) else "yellow"
+
+    def choose(*options):
+        return next((option for option in options if len(option) <= columns), "!")
+
+    title = choose("Terminal too small", "Too small", "Resize")
+    if rows == 1:
+        if names:
+            count = len(names)
+            top = names[0]
+            omitted = f" +{count - 1}" if count > 1 else ""
+            notice = choose(
+                f"Terminal too small | {count} alerts: {top}{omitted} | q to quit",
+                f"Resize | {count} alerts: {top}{omitted} | q quit",
+                f"Resize | {count} alerts: {top}{omitted}",
+                f"! {top}{omitted} | resize", f"! {count} alerts | resize",
+                f"! {top}{omitted}", f"!{count}",
+            )
+            return [colorize(notice, warning_role)]
+        return [colorize(choose("Terminal too small | Resize | q to quit",
+                                "Resize | q to quit", title), "yellow")]
+
+    if names and rows == 2:
+        title = choose("Terminal too small | Resize | q to quit",
+                       "Resize | q quit", title)
+    lines = [colorize(title, "yellow")]
+    shown = 0
+    if names:
+        count = len(names)
+        # Fit as many warning names as possible in the summary. Keep an
+        # explicit count and indicate any remaining names.
+        summary = f"{count} alerts"
+        warning = ""
+        for limit in range(count, 0, -1):
+            suffix = f" +{count - limit} more" if limit < count else ""
+            text = summary + ": " + ", ".join(names[:limit]) + suffix
+            if len(text) <= columns:
+                warning = text
+                shown = limit
+                break
+        if not warning:
+            top = names[0]
+            short = f"{top} +{count - 1}" if count > 1 else top
+            warning = choose(f"{top} ({summary})", short, f"! {summary}", f"!{count}")
+            shown = int(warning.startswith(top))
+        lines.append(colorize(warning, warning_role))
+
+    if len(lines) < rows:
+        hint = choose("Resize terminal | q to quit", "Resize | q quit", "q to quit", "q")
+        lines.append(colorize(hint, "dim"))
+    if repo_monitor is not None and len(lines) < rows:
+        repo = f"Repo {repo_monitor.get_status()}"
+        if terminal_line_fits(repo, columns):
+            lines.append(repo)
+        elif columns >= len("Repo status omitted"):
+            lines.append(colorize("Repo status omitted", "dim"))
+    if variation != "minimal" and len(lines) < rows:
+        suggestion = "Try --variation minimal"
+        if len(suggestion) <= columns:
+            lines.append(colorize(suggestion, "dim"))
+    # Use spare rows for the warnings that did not fit in the summary.
+    details = []
+    for name in names[shown:]:
+        if len(lines) + len(details) >= rows or len(name) > columns:
+            break
+        if details and len(details[-1]) + 2 + len(name) <= columns:
+            details[-1] += ", " + name
+        else:
+            details.append(name)
+    lines[2:2] = [colorize(line, warning_role) for line in details]
+    return lines
+
+
 class TerminalRenderer:
     def __init__(self, variation="balanced"):
         self.previous_lines = []
+        self.variation = variation
         self.enabled = sys.stdout.isatty()
         self.input_enabled = sys.stdin.isatty()
         self.last_terminal_size = None
@@ -1649,20 +1814,21 @@ class TerminalRenderer:
             except (OSError, UnicodeError):
                 pass
 
-    def render(self, frame, doctor_size=None):
+    def render(self, frame, terminal_size=None, alerts=(), repo_monitor=None):
         if not self.enabled:
             print(frame, flush=True)
             return
 
-        if doctor_size is None:
-            current_size = shutil.get_terminal_size((88, 24))
-        else:
-            current_size = doctor_terminal_size()
-            if current_size != doctor_size:
-                # Leave the just-resized terminal alone until the next frame.
-                self.last_terminal_size = None
-                return
-        lines = frame.splitlines()
+        current_size = live_terminal_size()
+        if terminal_size is not None and current_size != terminal_size:
+            # Leave the just-resized terminal alone until the next frame.
+            self.last_terminal_size = None
+            return
+
+        lines = frame.split("\n")
+        if (len(lines) > current_size.lines
+                or any(not terminal_line_fits(line, current_size.columns) for line in lines)):
+            lines = terminal_too_small(current_size, self.variation, alerts, repo_monitor)
         output = []
 
         if current_size != self.last_terminal_size:
@@ -1782,8 +1948,19 @@ def get_cpu_cores():
     except Exception:
         return []
 
-def health_explainability(cpu, temp, mem, disk, throttle, temp_warning):
+def health_explainability(cpu, temp, mem, disk, throttle, temp_warning,
+                          *, health=100, hailo_temp=None, write_rate=0):
     reasons = []
+    # Keep active critical power events visible before lower-priority reasons,
+    # including in the two-reason Compact and Minimal displays.
+    if throttle and throttle.get("throttled"):
+        reasons.append("Active throttling")
+    if throttle and throttle.get("undervoltage"):
+        reasons.append("Undervoltage detected")
+    if throttle and throttle.get("soft_temp_limit"):
+        reasons.append("Soft temperature limit")
+    if hailo_temp is not None and hailo_temp > HAILO_TEMP_WARNING:
+        reasons.append(f"NPU temp {hailo_temp:.1f}C")
     if cpu > 80:
         reasons.append(f"CPU pressure {cpu:.1f}%")
     if temp is not None and temp > temp_warning:
@@ -1792,12 +1969,12 @@ def health_explainability(cpu, temp, mem, disk, throttle, temp_warning):
         reasons.append(f"RAM high {mem:.1f}%")
     if disk > 90:
         reasons.append(f"Disk near full {disk:.1f}%")
-    if throttle and throttle.get("throttled"):
-        reasons.append("Active throttling")
-    if throttle and throttle.get("undervoltage"):
-        reasons.append("Undervoltage detected")
     if throttle and throttle.get("freq_capped"):
         reasons.append("Frequency capped")
+    if not reasons and health < 80:
+        reasons.append(f"Reduced health ({health}%)")
+    if write_rate >= HEAVY_DISK_WRITE_KIB:
+        reasons.append("Heavy disk writes")
     return reasons[:3]
 
 
@@ -1806,9 +1983,10 @@ def render_health_why_line(health_why_reasons, width):
         reason_lower = reason.lower()
         if "undervoltage" in reason_lower or "throttling" in reason_lower:
             return colorize(reason, "red")
-        if "temp" in reason_lower or "cpu" in reason_lower:
+        if ("temp" in reason_lower or "cpu" in reason_lower
+                or reason == "Frequency capped" or reason.startswith("Reduced health")):
             return colorize(reason, "yellow")
-        if "ram" in reason_lower or "disk" in reason_lower or "freq" in reason_lower:
+        if "ram" in reason_lower or "disk" in reason_lower:
             return colorize(reason, "magenta")
         return colorize(reason, "white")
 
@@ -1879,8 +2057,10 @@ def power_stability_assessment(metrics, state):
         return "Power telemetry unavailable"
     if throttle.get("undervoltage"):
         return "Active undervoltage detected"
-    if throttle.get("throttled") or throttle.get("soft_temp_limit"):
+    if throttle.get("throttled"):
         return "Active throttling detected"
+    if throttle.get("soft_temp_limit"):
+        return "Soft temperature limit active"
     if throttle.get("freq_capped"):
         return "Frequency cap active"
     if state.throttle_occurred_latch:
@@ -2224,6 +2404,7 @@ DOCTOR_INSIGHT_VALUES = {
         "Past power/throttle event detected": ("yellow", "Past power/throttle"),
         "Active undervoltage detected": ("red", "Active undervoltage"),
         "Active throttling detected": ("red", "Active throttling"),
+        "Soft temperature limit active": ("yellow", "Soft temp limit"),
         "Power telemetry unavailable": (None, "Power data N/A"),
     },
     "Storage": {
@@ -2281,7 +2462,7 @@ def doctor_dual_metric_row(left_label, left_value, right_label, right_value, wid
     return panel_line(truncate_display(content, width - 4), width)
 
 def doctor_insight_status(alerts, repo_status, width, column_widths):
-    critical = {"undervoltage", "throttling", "soft_temp_limit", "high_temp", "high_disk"}
+    critical = {"undervoltage", "throttling", "high_temp", "high_disk"}
     alert_color = "red" if critical.intersection(alerts) else "yellow" if alerts else "green"
     def alert_value(space):
         summary = ", ".join(alerts[:3]) if alerts else "none"
@@ -2322,10 +2503,17 @@ def doctor_insight_status(alerts, repo_status, width, column_widths):
             for text in (alert_line, repo_line) if text]
 
 
-def process_name_for_display(name, width):
+def printable_process_name(name):
     # Printable ASCII has one cell per character on all supported glyph sets.
-    safe = "".join(char if " " <= char <= "~" else "?" for char in name)
-    return truncate_display(safe.strip() or "unknown", width)
+    return "".join(char if " " <= char <= "~" else "?" for char in name)
+
+
+def process_name_for_display(name, width):
+    return truncate_display(printable_process_name(name).strip() or "unknown", width)
+
+
+def legacy_process_winner(name, percent):
+    return f"{printable_process_name(name)} {percent:.1f}%"
 
 
 def process_percent_text(value):
@@ -2585,7 +2773,7 @@ def evaluate_alerts(metrics):
         alerts.append("high_disk")
     if metrics["temperature"] is not None and metrics["temperature"] >= metrics.get("temp_critical", TEMP_CRITICAL):
         alerts.append("high_temp")
-    if metrics["disk_write_per_sec"] >= 1024:
+    if metrics["disk_write_per_sec"] >= HEAVY_DISK_WRITE_KIB:
         alerts.append("heavy_disk_write")
     throttle = metrics["throttle"] or {}
     if throttle.get("undervoltage"):
@@ -2721,7 +2909,7 @@ def render_compact_dashboard(lines, metrics, state, width, bar_width):
 
 def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None):
     if terminal_size is None:
-        terminal_size = (doctor_terminal_size() if view.get("mode") == "doctor" and state._doctor_processes
+        terminal_size = (live_terminal_size() if view.get("mode") == "doctor" and state._doctor_processes
                          else shutil.get_terminal_size((88, 24)))
     terminal_width, terminal_height = terminal_size
     compact = view["compact"] or terminal_width < 72
@@ -3091,9 +3279,10 @@ def sample_doctor_processes(state, processes):
     state._process_sample_at = time.monotonic()
     state._process_sample_failed = False
     if ram_winner:
-        state.last_top_mem_process = f"{ram_winner[1]} {ram_winner[0]:.1f}%"
-    if cpu_winner:
-        state.last_top_cpu_process = f"{cpu_winner[1]} {cpu_winner[0]:.1f}%"
+        state.last_top_mem_process = legacy_process_winner(ram_winner[1], ram_winner[0])
+    state.last_top_cpu_process = (
+        legacy_process_winner(cpu_winner[1], cpu_winner[0]) if cpu_winner else "N/A"
+    )
 
 
 def refresh_doctor_processes(state):
@@ -3108,12 +3297,13 @@ def refresh_doctor_processes(state):
         state._process_sample_failed = True
 
 
-def collect_metrics(state, boot_time):
+def collect_metrics(state, boot_time, core_loads=None):
     temperature, frequency, throttle = state.pi_monitor.get_stats()
     pi_model = state.pi_model
     thermal_profile_name, thermal_profile = thermal_profile_for_model(pi_model)
     mem_percent = psutil.virtual_memory().percent
-    core_loads = psutil.cpu_percent(interval=None, percpu=True)
+    if core_loads is None:
+        core_loads = psutil.cpu_percent(interval=None, percpu=True)
 
     if core_loads:
         cpu_load = sum(core_loads) / len(core_loads)
@@ -3126,6 +3316,7 @@ def collect_metrics(state, boot_time):
     swap_percent = get_swap_usage()
 
     hailo_snap = state.hailo_monitor.get_stats()
+    hailo_temp = hailo_snap["temp_c"] if hailo_snap else None
     system_health = calculate_system_health(
         cpu_load,
         temperature,
@@ -3133,7 +3324,7 @@ def collect_metrics(state, boot_time):
         disk_usage,
         throttle,
         thermal_profile,
-        hailo_temp=hailo_snap["temp_c"] if hailo_snap else None,
+        hailo_temp=hailo_temp,
     )
 
     state.health_history.append(system_health)
@@ -3183,12 +3374,11 @@ def collect_metrics(state, boot_time):
                 cpu = proc.info.get("cpu_percent")
                 if cpu and cpu > 0:
                     cpu_procs.append((name, cpu))
-            if mem_procs:
-                top_mem = max(mem_procs, key=lambda x: x[1])
-                top_mem_process = f"{top_mem[0]} {top_mem[1]:.1f}%"
-            if cpu_procs:
-                top_cpu = max(cpu_procs, key=lambda x: x[1])
-                top_cpu_process = f"{top_cpu[0]} {top_cpu[1]:.1f}%"
+            mem_winner = (legacy_process_winner(*max(mem_procs, key=lambda x: x[1]))
+                          if mem_procs else top_mem_process)
+            cpu_winner = (legacy_process_winner(*max(cpu_procs, key=lambda x: x[1]))
+                          if cpu_procs else "N/A")
+            top_mem_process, top_cpu_process = mem_winner, cpu_winner
         except Exception:
             pass
         state.last_top_cpu_process = top_cpu_process
@@ -3214,7 +3404,10 @@ def collect_metrics(state, boot_time):
         "system_stability": system_stability,
         "storage_health": storage_health,
         "uptime": format_uptime(time.time() - boot_time),
-        "health_why": health_explainability(cpu_load, temperature, mem_percent, disk_usage, throttle, thermal_profile["warning"]),
+        "health_why": health_explainability(
+            cpu_load, temperature, mem_percent, disk_usage, throttle, thermal_profile["warning"],
+            health=system_health, hailo_temp=hailo_temp, write_rate=disk_write_per_sec,
+        ),
         "pi_model": pi_model,
         "thermal_profile_name": thermal_profile_name,
         "temp_warning": thermal_profile["warning"],
@@ -3352,26 +3545,27 @@ def main():
     renderer = TerminalRenderer(view["mode"])
     state._doctor_processes = view["mode"] == "doctor" and not args.once and renderer.enabled
 
-    psutil.cpu_percent(interval=0.1, percpu=True)
     state.pi_monitor.wait_ready()
     state.hailo_monitor.wait_ready()
+    first_core_loads = psutil.cpu_percent(interval=0.1, percpu=True)
 
     try:
         if not args.once:
             renderer.start()
         while True:
-            metrics = collect_metrics(state, boot_time)
+            metrics = collect_metrics(state, boot_time, first_core_loads)
+            first_core_loads = None
             metrics["active_alerts"] = evaluate_alerts(metrics)
             if args.watch:
                 log_alert_events(state, metrics["active_alerts"])
             state.active_alerts = metrics["active_alerts"]
-            doctor_size = doctor_terminal_size() if state._doctor_processes else None
+            terminal_size = live_terminal_size() if renderer.enabled and not args.once else None
             frame = render_dashboard(
                 metrics,
                 state,
                 view=view,
                 refresh_interval=args.refresh,
-                terminal_size=doctor_size,
+                terminal_size=terminal_size,
             )
 
             if args.once:
@@ -3379,7 +3573,7 @@ def main():
                 if args.export:
                     export_snapshot(metrics, args.export, args.output)
             else:
-                renderer.render(frame, doctor_size=doctor_size)
+                renderer.render(frame, terminal_size, metrics["active_alerts"], state.repo_check_monitor)
 
             if args.once:
                 break

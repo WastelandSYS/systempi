@@ -160,6 +160,8 @@ chmod +x install.sh uninstall.sh
 sudo ./install.sh
 ```
 
+The installer refuses unrelated shortcuts and unsafe install paths. Reinstalling preserves the record of dependencies SystemPi installed directly. It cannot recover entries already lost on an earlier reinstall.
+
 Launch with:
 
 ```bash
@@ -170,18 +172,23 @@ systempi
 
 # UNINSTALLATION
 
+Choose one of the following from your SystemPi repository folder.
+
+Remove SystemPi and its dependency record, keeping all packages installed:
+
 ```bash
-cd systempi
 sudo ./uninstall.sh
 ```
 
-Optional dependency cleanup:
+Or remove SystemPi and also request cleanup of recorded dependencies:
 
 ```bash
 sudo ./uninstall.sh --remove-deps
 ```
 
-The uninstaller removes the global `systempi` shortcut from `/usr/local/bin`. It does not delete your cloned repository folder.
+With `--remove-deps`, each removal requires a successful APT simulation listing only that package. Skipped or failed entries remain in `/usr/local/lib/systempi/installed-packages` for review or retry, and the command exits with an error. Successful cleanup removes the record.
+
+Both options remove the installed script and recognized SystemPi shortcut. Your cloned repository folder is kept.
 
 ---
 
