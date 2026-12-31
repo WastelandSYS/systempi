@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import termios
+import textwrap
 import threading
 import time
 import tty
@@ -35,7 +36,7 @@ from pathlib import Path
 import psutil
 
 # Constants
-SYSTEMPI_VERSION = "2.3.1"
+SYSTEMPI_VERSION = "2.4.0"
 # Fallback thermal thresholds used when no model-specific profile is available.
 TEMP_WARNING = 60
 TEMP_CRITICAL = 75
@@ -299,6 +300,9 @@ class SystemState:
     def __init__(self, interface=None, refresh_interval=1.0, repo_check=False):
         self.net_sample = None
         self.disk_sample = None
+        self.alert_session = None
+        self.disk_raw_sample = None
+        self.disk_write_verified = False
         self.health_history = deque(maxlen=60)
         self.health_total = 0.0
         self.health_sample_count = 0
@@ -1565,7 +1569,25 @@ def get_network_usage(state):
         return 0.0, 0.0
 
 
+def disk_counter_snapshot():
+    """The raw counters from psutil's just-completed nowrap sample, if exposed."""
+    try:
+        # psutil compensates for resets before returning the aggregate. Use
+        # the same read's raw cache so validity adds no device reads.
+        raw = psutil._common.wrap_numbers.cache_info()[0]["psutil.disk_io_counters"]
+        # A device read reset has no bearing on the write observation.
+        writes = {device: counters[3] for device, counters in raw.items()}
+        return writes if all(type(value) is int and value >= 0 for value in writes.values()) else None
+    except (AttributeError, KeyError, IndexError, TypeError):
+        return None
+
+
 def get_disk_io(state):
+    tracking = getattr(state, "alert_session", None) is not None
+    if tracking:
+        state.disk_write_verified = False
+        previous_raw = state.disk_raw_sample
+        state.disk_raw_sample = None
     try:
         stats = psutil.disk_io_counters()
         if not stats:
@@ -1574,10 +1596,22 @@ def get_disk_io(state):
 
         previous = state.disk_sample
         state.disk_sample = (time.monotonic(), stats.read_bytes, stats.write_bytes)
-        return counter_rates(previous, state.disk_sample)
+        rates = counter_rates(previous, state.disk_sample)
     except Exception:
         state.disk_sample = None
         return 0.0, 0.0
+
+    if tracking:
+        raw = disk_counter_snapshot()
+        state.disk_raw_sample = raw
+        if previous is not None and previous_raw and raw and raw.keys() == previous_raw.keys():
+            elapsed = state.disk_sample[0] - previous[0]
+            state.disk_write_verified = (
+                math.isfinite(elapsed) and elapsed > 0
+                and state.disk_sample[2] >= previous[2]
+                and all(previous_raw[device] <= raw[device] for device in raw)
+            )
+    return rates
 
 
 def get_system_load_average():
@@ -1785,6 +1819,72 @@ def terminal_too_small(size, variation, alerts, repo_monitor=None):
     return lines
 
 
+class TerminalKeys:
+    """Decode actions without treating bytes inside terminal reports as keys."""
+
+    def __init__(self):
+        self.mode = ""
+        self.escape_at = 0.0
+        self.sequence = b""
+        self.remaining = 0
+
+    def feed(self, data):
+        for byte in data:
+            if self.mode == "paste":
+                self.sequence = (self.sequence + bytes([byte]))[-6:]
+                if self.sequence == b"\x1b[201~":
+                    self.mode = ""
+                continue
+            if self.mode == "string":
+                if byte == 7 or (self.sequence == b"\x1b" and byte == 92):
+                    self.mode = ""
+                self.sequence = bytes([byte])
+                continue
+            if self.remaining:
+                self.remaining -= 1
+                continue
+            if byte == 27:
+                self.mode = "escape"
+                self.escape_at = time.monotonic()
+                continue
+            if self.mode == "escape":
+                self.mode = ""
+                if byte in (91, 79):  # CSI / SS3
+                    self.mode = "csi" if byte == 91 else "ss3"
+                    self.sequence = b""
+                    continue
+                if byte in b"]PX^_":  # OSC and other control strings
+                    self.mode = "string"
+                    self.sequence = b""
+                    continue
+                if time.monotonic() - self.escape_at < 0.05:
+                    continue  # Alt chord, rather than a separate action.
+            if self.mode in ("csi", "ss3"):
+                if self.mode == "csi" and not self.sequence and byte == 91:
+                    self.sequence = b"["  # Linux console function keys.
+                    continue
+                if 64 <= byte <= 126:
+                    mode, prefix = self.mode, self.sequence
+                    self.mode = ""
+                    if prefix in (b"", b"1") and byte in b"AB":
+                        yield "up" if byte == 65 else "down"
+                    elif mode == "csi" and prefix == b"" and byte == 77:
+                        self.remaining = 3  # X10 mouse report payload.
+                    elif mode == "csi" and prefix == b"200" and byte == 126:
+                        self.mode, self.sequence = "paste", b""
+                elif len(self.sequence) < 16:
+                    self.sequence += bytes([byte])
+                continue
+            if byte >= 0x80:
+                # Discard UTF-8 input without mistaking a continuation byte
+                # for a standalone terminal introducer.
+                self.remaining = (1 if 0xC2 <= byte <= 0xDF else
+                                  2 if 0xE0 <= byte <= 0xEF else
+                                  3 if 0xF0 <= byte <= 0xF4 else 0)
+            elif byte in b"aAcCyYnNqQjk":
+                yield chr(byte).lower()
+
+
 class TerminalRenderer:
     def __init__(self, variation="balanced"):
         self.previous_lines = []
@@ -1793,6 +1893,8 @@ class TerminalRenderer:
         self.input_enabled = sys.stdin.isatty()
         self.last_terminal_size = None
         self.original_stdin_attrs = None
+        self.keys = TerminalKeys()
+        self.alerts_shortcut = False
         self.title_sequences = terminal_title_sequences(variation)
         self.title_active = False
 
@@ -1829,6 +1931,16 @@ class TerminalRenderer:
         if (len(lines) > current_size.lines
                 or any(not terminal_line_fits(line, current_size.columns) for line in lines)):
             lines = terminal_too_small(current_size, self.variation, alerts, repo_monitor)
+            hint = "a alerts | q quit"
+            if self.alerts_shortcut and current_size.columns >= len(hint):
+                for index, line in enumerate(lines):
+                    if strip_ansi(line).lower() in ("resize terminal | q to quit", "resize | q quit",
+                                                    "q to quit", "q"):
+                        lines[index] = colorize(hint, "dim")
+                        break
+                else:
+                    if len(lines) < current_size.lines:
+                        lines.append(colorize(hint, "dim"))
         output = []
 
         if current_size != self.last_terminal_size:
@@ -1851,32 +1963,31 @@ class TerminalRenderer:
 
         self.previous_lines = lines
 
-    def should_quit(self):
-        if not self.input_enabled:
-            return False
-        ready, _, _ = select.select([sys.stdin], [], [], 0)
-        if not ready:
-            return False
-        try:
-            key = os.read(sys.stdin.fileno(), 1).decode("utf-8", errors="ignore").lower()
-        except OSError:
-            return False
-        return key == "q"
-
-    def wait_for_next_frame(self, delay):
+    def wait_for_next_frame(self, delay, on_key=None):
         if not self.input_enabled:
             time.sleep(delay)
             return True
-        deadline = time.time() + delay
+        deadline = time.monotonic() + delay
         while True:
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return True
             ready, _, _ = select.select([sys.stdin], [], [], remaining)
             if not ready:
                 return True
-            if self.should_quit():
-                return False
+            try:
+                data = os.read(sys.stdin.fileno(), 256)
+            except OSError:
+                data = b""
+            if not data:
+                # A closed input descriptor remains readable after EOF.
+                time.sleep(max(0, deadline - time.monotonic()))
+                return True
+            for key in self.keys.feed(data):
+                if key == "q":
+                    return False
+                if self.enabled and on_key is not None:
+                    on_key(key)
 
     def stop(self):
         if self.original_stdin_attrs is not None:
@@ -2243,23 +2354,44 @@ def has_power_warning(throttle, latch):
         or throttle.get("soft_temp_limit")
     )
 
-def render_power_rows(lines, metrics, state, width):
+def render_power_rows(lines, metrics, state, width, paired_bar_width=None):
     throttle = metrics["throttle"]
     if throttle is None:
-        lines.append(metric_row("Throttled", "N/A", width=width))
-        lines.append(metric_row("Freq Capped", "N/A", width=width))
-        lines.append(metric_row("Occurred", "N/A", width=width))
-        lines.append(metric_row("Undervoltage", "N/A", width=width))
-        return
+        flags = [(label, "N/A", None) for label in
+                 ("Throttled", "Freq Capped", "Occurred", "Undervoltage")]
+    else:
+        flags = [
+            ("Throttled", throttle["throttled"], "red"),
+            ("Freq Capped", throttle["freq_capped"], "yellow"),
+            ("Occurred", state.throttle_occurred_latch, "red"),
+            ("Undervoltage", throttle["undervoltage"], "red"),
+        ]
+        flags = [(label, "YES" if active else "NO", role if active else "green")
+                 for label, active, role in flags]
 
-    throttle_color = "red" if throttle["throttled"] else "green"
-    freq_capped_color = "yellow" if throttle["freq_capped"] else "green"
-    occurred_color = "red" if state.throttle_occurred_latch else "green"
-    undervolt_color = "red" if throttle["undervoltage"] else "green"
-    lines.append(metric_row("Throttled", "YES" if throttle["throttled"] else "NO", color=throttle_color, width=width))
-    lines.append(metric_row("Freq Capped", "YES" if throttle["freq_capped"] else "NO", color=freq_capped_color, width=width))
-    lines.append(metric_row("Occurred", "YES" if state.throttle_occurred_latch else "NO", color=occurred_color, width=width))
-    lines.append(metric_row("Undervoltage", "YES" if throttle["undervoltage"] else "NO", color=undervolt_color, width=width))
+    if paired_bar_width is not None:
+        pairs = []
+        # Standard meter starts at 34 and badge text at 36 + bar width.
+        right_column = 34
+        status_column = 36 + paired_bar_width
+        for (label, value, role), (right_label, right_value, right_role) in (
+                (flags[0], flags[1]), (flags[2], flags[3])):
+            left_value = f"{value:>10}"
+            if role:
+                left_value = colorize(left_value, role)
+            left = f"{label:<14}{left_value}"
+            status = f"{right_value:<3}"
+            if right_role:
+                status = colorize(status, right_role)
+            right = f"{right_label:<{status_column - right_column}}{status}"
+            pairs.append(doctor_pair(left, right, right_column, width))
+        if all(pairs):
+            lines.extend(pairs)
+            return
+
+    for label, value, role in flags:
+        lines.append(metric_row(label, value, color=role, width=width))
+
 
 def choose_bar_width(width, compact, profile):
     if profile == "short":
@@ -2288,11 +2420,35 @@ def choose_trend_width(width, mode):
 def render_top_panel(lines, width, metrics, refresh_interval):
     lines.append(GLYPHS["top_left"] + GLYPHS["horizontal"] * width + GLYPHS["top_right"])
     title = colorize(f"SYSTEMPI v{SYSTEMPI_VERSION} Dashboard", "bold_cyan")
-    subtitle = f"Interface: {metrics['network_interface'] or 'N/A'} | Refresh: {refresh_interval:g}s | q = quit"
-    header_inner_width = width - 2
-    title_padding = max(1, header_inner_width - len(strip_ansi(title)) - len(subtitle))
-    header = f"{title}{' ' * title_padding}{COLORS['dim']}{subtitle}{RESET}"
-    lines.append(panel_line(truncate_display(header, header_inner_width), width))
+    if metrics.get("_alerts_shortcut"):
+        interface = metrics["network_interface"] or "N/A"
+        hints = ("a = alerts | q = quit", "a alerts | q quit", "a/q")
+        title_text = f"SYSTEMPI v{SYSTEMPI_VERSION} Dashboard"
+        candidates = (
+            f"{title_text}  Interface: {interface} | Refresh: {refresh_interval:g}s | {hints[0]}",
+            f"{title_text}  {interface} | {refresh_interval:g}s | {hints[0]}",
+            f"{title_text}  {hints[0]}",
+            f"SYSTEMPI v{SYSTEMPI_VERSION}  {hints[1]}",
+            hints[1], hints[2],
+        )
+        # Keep the existing symmetric one-cell border margin. The
+        # subtitle/shortcuts use the remaining space, not a fixed gap.
+        inner = width - 2
+        header = next((line for line in candidates
+                       if line.isascii() and terminal_line_fits(line, inner)), "")
+        if header.startswith("SYSTEMPI"):
+            label, _, detail = header.partition("  ")
+            gap = " " * max(2, inner - len(label) - len(detail))
+            header = colorize(label, "bold_cyan") + gap + colorize(detail, "dim")
+        elif header:
+            header = " " * max(0, inner - len(header)) + colorize(header, "dim")
+        lines.append(panel_line(header, width))
+    else:
+        subtitle = f"Interface: {metrics['network_interface'] or 'N/A'} | Refresh: {refresh_interval:g}s | q = quit"
+        header_inner_width = width - 2
+        title_padding = max(1, header_inner_width - len(strip_ansi(title)) - len(subtitle))
+        header = f"{title}{' ' * title_padding}{COLORS['dim']}{subtitle}{RESET}"
+        lines.append(panel_line(truncate_display(header, header_inner_width), width))
     lines.append(divider(width))
 
 def key_value_line(label, value, width, label_width=14):
@@ -2380,6 +2536,71 @@ def format_compact_uptime(uptime, width=None):
     if width is not None and width < 58:
         return "".join(str(uptime).split())
     return str(uptime)
+
+
+def doctor_pair(left, right, right_column, width):
+    """Join complete cells at a fixed column, or leave their rows stacked."""
+    left_width = len(strip_ansi(left))
+    if left_width + 2 > right_column or right_column + len(strip_ansi(right)) > width - 2:
+        return None
+    return panel_line(left + " " * (right_column - left_width) + right, width)
+
+
+def render_hailo_rows(lines, metrics, width, bar_width, paired):
+    nnc = metrics["hailo_nnc_util"]
+    nnc_value = f"{nnc:.1f}"
+    nnc_badge = status_badge(nnc, 70, 90)
+    temperature = metrics["hailo_temp_c"]
+    temp_value = f"{temperature:.1f}" if temperature is not None else None
+    temp_unit = GLYPHS["temperature_unit"]
+    temp_badge = (
+        status_badge(temperature, HAILO_TEMP_WARNING, HAILO_TEMP_CRITICAL)
+        if temperature is not None else None
+    )
+    used = metrics["hailo_ram_used_mb"]
+    if used is not None:
+        ram = f"{used} / {metrics['hailo_ram_total_mb']} MB"
+        ram_percent = f"({metrics['hailo_ram_util']:.1f}%)"
+    cpu_value = f"{metrics['hailo_cpu_util']:.1f}"
+
+    load_pair = ram_pair = None
+    if paired:
+        # The shortened NNC meter leaves room for the shared right-hand
+        # label and six-character value field. The temp badge lands at the
+        # same text column as the standard meter badges.
+        right_column = 43
+        badge_column = 36 + bar_width
+        if temp_badge and len(nnc_value) <= 10 and len(temp_value) <= 6:
+            load = (f"{'NNC Load':<14}{colorize(f'{nnc_value:>10}', nnc_badge[1])} %  "
+                    f"{percent_bar(nnc, 7, 70, 90)}  {colorize(nnc_badge[0], nnc_badge[1])}")
+            temp = f"{'NPU Temp':<10}{colorize(f'{temp_value:>6}', temp_badge[1])} {temp_unit}"
+            gap = badge_column - right_column - len(strip_ansi(temp))
+            if gap >= 2:
+                load_pair = doctor_pair(load, temp + " " * gap + colorize(*temp_badge),
+                                        right_column, width)
+        if used is not None and len(cpu_value) <= 6:
+            memory = f"{'NPU RAM':<14}{colorize(ram, 'white')} {ram_percent}"
+            cpu = f"{'NPU CPU':<10}{colorize(f'{cpu_value:>6}', 'white')} %"
+            ram_pair = doctor_pair(memory, cpu, right_column, width)
+        # An absent optional field keeps its original omission. If a
+        # complete pair cannot fit, use the original section as a whole.
+        if (temp_badge and load_pair is None) or (used is not None and ram_pair is None):
+            load_pair = ram_pair = None
+
+    if load_pair is not None:
+        lines.append(load_pair)
+    else:
+        lines.append(metric_row("NNC Load", nnc_value, "%", bar=percent_bar(nnc, bar_width, 70, 90),
+                                badge=nnc_badge, color=nnc_badge[1], width=width))
+        if temp_badge:
+            lines.append(metric_row("NPU Temp", temp_value, temp_unit, badge=temp_badge,
+                                    color=temp_badge[1], width=width))
+    if ram_pair is not None:
+        lines.append(ram_pair)
+    else:
+        if used is not None:
+            lines.append(metric_row("NPU RAM", ram, ram_percent, color="white", width=width))
+        lines.append(metric_row("NPU CPU", cpu_value, "%", color="white", width=width))
 
 
 def doctor_column_widths(width, left_ratio):
@@ -2786,6 +3007,319 @@ def evaluate_alerts(metrics):
         alerts.append("soft_temp_limit")
     return alerts
 
+# Critical conditions lead the display, in the same severity groups as Doctor.
+ALERT_CONDITIONS = {
+    "undervoltage": ("Undervoltage", "red"),
+    "throttling": ("CPU throttling", "red"),
+    "high_temp": ("High CPU temperature", "red"),
+    "high_disk": ("Root disk nearly full", "red"),
+    "soft_temp_limit": ("Soft temperature limit", "yellow"),
+    "frequency_capped": ("CPU frequency capped", "yellow"),
+    "high_cpu": ("High CPU load", "yellow"),
+    "high_ram": ("High RAM use", "yellow"),
+    "heavy_disk_write": ("Heavy disk writes", "yellow"),
+}
+
+
+class AlertSession:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.sampled_at = self.started
+        self.active = {}
+        self.completed = deque(maxlen=100)
+        self.unknown = set(ALERT_CONDITIONS)
+        self.visible = False
+        self.confirm_clear = False
+        self.offset = 0
+        self.scroll_anchor = None
+        self.scroll_delta = 0
+
+    def update(self, metrics, disk_write_verified):
+        now = self.sampled_at = time.monotonic()
+        ended = None
+        throttle = metrics.get("throttle") or {}
+        readings = {}
+        for alert, key, text in (
+            ("undervoltage", "undervoltage", "Detected"),
+            ("throttling", "throttled", "Active"),
+            ("soft_temp_limit", "soft_temp_limit", "Active"),
+            ("frequency_capped", "freq_capped", "Active"),
+        ):
+            if type(throttle.get(key)) is bool:
+                readings[alert] = text
+        cores = metrics.get("core_loads")
+        for alert, key, unit, precision, valid in (
+            ("high_cpu", "cpu_load", "%", 1, cores and all(valid_process_percent(v, 100) for v in cores)),
+            ("high_ram", "mem_percent", "%", 1, True),
+            ("high_disk", "disk_usage", "%", 1, True),
+            ("high_temp", "temperature", GLYPHS["temperature_unit"], 1, True),
+            ("heavy_disk_write", "disk_write_per_sec", " KiB/s", 2, disk_write_verified),
+        ):
+            value = metrics.get(key)
+            if alert == "high_temp":
+                try:
+                    measured = type(value) in (int, float) and math.isfinite(value)
+                except OverflowError:
+                    measured = False
+            else:
+                measured = valid_process_percent(value, 100 if unit == "%" else math.inf)
+            if valid and measured:
+                text = f"{value:.{precision}f}{unit}"
+                readings[alert] = text if len(text) <= 20 else f"{value:.4g}{unit}"
+
+        # The legacy predicates and watch log keep their original semantics.
+        observed = set(metrics["active_alerts"])
+        self.unknown = ALERT_CONDITIONS.keys() - readings.keys()
+        for alert in ALERT_CONDITIONS:
+            incident = self.active.get(alert)
+            if alert in self.unknown:
+                if incident is not None:
+                    incident["gap"] = True
+            elif alert in observed:
+                if incident is None:
+                    incident = self.active[alert] = {"first": now, "gap": False}
+                incident.update(reading=readings[alert])
+            elif incident is not None:
+                if ended is None:
+                    ended = datetime.now().astimezone()
+                self.completed.appendleft((ended, alert, now - incident["first"], incident["gap"]))
+                del self.active[alert]
+
+    def handle_key(self, key):
+        if key == "a":
+            self.visible = not self.visible
+            self.confirm_clear = False
+        elif not self.visible:
+            return False
+        elif self.confirm_clear and key in ("y", "n"):
+            if key == "y":
+                self.completed.clear()
+                if self.scroll_anchor and self.scroll_anchor[0][0] == "history":
+                    self.scroll_anchor = None
+            self.confirm_clear = False
+        elif key == "c" and self.completed and not self.confirm_clear:
+            self.confirm_clear = True
+        elif key in ("up", "down", "j", "k"):
+            self.scroll_delta += 1 if key in ("down", "j") else -1
+        else:
+            return False
+        return True
+
+
+def alert_elapsed(seconds):
+    seconds = max(0, int(seconds))
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{seconds:02d}s"
+
+
+def render_alerts(session, view, size):
+    columns, height = size
+    cap = {"minimal": 74, "compact": 76}.get(view["mode"], 86)
+    width = min(columns - 2, cap)
+    inner = width - 2
+    if columns < 10 or height <= 0:
+        if columns <= 0 or height <= 0:
+            return ""
+        signal = "!" if session.active or session.unknown else "a/q"
+        if session.confirm_clear:
+            signal = "Clear y/n" if columns >= 9 else "y/n"
+        return colorize(signal[:columns], "yellow")
+
+    bordered = inner >= 14 and height >= 3
+    if bordered:
+        lines = [GLYPHS["top_left"] + GLYPHS["horizontal"] * width + GLYPHS["top_right"]]
+        bottom = GLYPHS["bottom_left"] + GLYPHS["horizontal"] * width + GLYPHS["bottom_right"]
+    else:
+        lines, bottom, inner = [], "", columns
+
+    content = []
+    anchors = []
+
+    def mark(anchor):
+        anchors.append((len(content), anchor))
+
+    def wrapped(text, role=None, recovered=False):
+        for line in textwrap.wrap(text, inner):
+            if recovered:
+                line = line.replace("Recovered", colorize("Recovered", "green"), 1)
+            content.append(colorize(line, role) if role else line)
+
+    def title(text):
+        wrapped(text, "bold_cyan")
+
+    def table(values, widths, role=None, recovered=False):
+        if all(len(value) <= cols for value, cols in zip(values, widths)):
+            cells = []
+            for i, (value, cols) in enumerate(zip(values, widths)):
+                cell_role = role if i == 0 else "green" if recovered and i == 2 else None
+                cell = colorize(value, cell_role) if cell_role else value
+                cells.append(cell + " " * (cols - len(value)))
+            content.append("  ".join(cells))
+        else:
+            wrapped(" | ".join(values), role, recovered)
+
+    unverified = len(session.active.keys() & session.unknown)
+    verified = len(session.active) - unverified
+    tab = f"DASHBOARD / ALERTS ({verified})"
+    elapsed = alert_elapsed(session.sampled_at - session.started)
+    navigation = ("a = dashboard | q = quit" if inner >= 24 else "a back | q quit")
+    if inner < len(navigation):
+        navigation = "a back | q"
+    prompt = "Clear history? y/n" if session.confirm_clear else (
+        "Up/Down | j/k scroll | c = clear" if inner >= 32 else "j/k | c clear")
+    if session.confirm_clear and inner < len(prompt):
+        prompt = "Clear? y/n"
+    heading = f"SYSTEMPI v{SYSTEMPI_VERSION} Alerts"
+    if len(heading) > inner:
+        heading = "SYSTEMPI Alerts" if inner >= 15 else "Alerts"
+
+    # A roomy Alerts viewport follows the dashboard's visual rhythm:
+    # left-aligned labels, right-aligned shortcuts, one-cell side margins
+    # and breathing room. Width controls pairing; height controls spacing.
+    paired_header = bordered and inner >= 70 and height >= 10
+    roomy = paired_header and height >= 18
+
+    def two_sides(left, right):
+        gap = inner - len(strip_ansi(left)) - len(strip_ansi(right))
+        return left + " " * max(1, gap) + right
+
+    chrome = [colorize(heading, "bold_cyan"), navigation]
+    mark(("summary",))
+    if paired_header:
+        chrome = [
+            two_sides(colorize(heading, "bold_cyan"), colorize(navigation, "dim")),
+        ]
+        if height >= 14:
+            chrome.append("")
+        chrome.extend([
+            two_sides(tab, colorize(prompt, "yellow" if session.confirm_clear else "dim")),
+            colorize(f"Session {elapsed}", "dim"),
+        ])
+        if roomy:
+            chrome.append("")
+    elif bordered and height >= 7:
+        state_line = tab if len(tab) <= inner else f"ALERTS ({verified})"
+        uncertainty = f" | {unverified} last-active" if unverified else (
+            " | unverified" if session.unknown else "")
+        if len(state_line + uncertainty) <= inner:
+            state_line += uncertainty
+        elif session.unknown and len(state_line) + 2 <= inner:
+            state_line += " ?"
+        chrome.append(state_line)
+        chrome.append(prompt)
+        session_time = f"Session {elapsed}"
+        if height >= 8 and len(session_time) <= inner:
+            chrome.append(session_time)
+        else:
+            wrapped(session_time)
+    else:
+        short = "a/q j/k c" if inner < 14 else "a/q | j/k | c"
+        chrome = [colorize(short, "bold_cyan")] if height > len(lines) * 2 + 1 else []
+        if not chrome:
+            wrapped(short, "dim")
+        wrapped(f"Alerts ({verified}) | Session {elapsed}", "bold_cyan")
+        if session.confirm_clear:
+            if chrome:
+                chrome[0] = colorize("Clear? y/n", "yellow")
+            elif bordered:
+                return "\n".join(lines + [panel_line("Clear? y/n", width), bottom])
+            else:
+                return colorize("Clear? y/n", "yellow")
+
+    if session.unknown:
+        wrapped(f"{len(session.unknown)} readings unverified"
+                + (f" | {unverified} last-active" if unverified else ""), "yellow")
+    title("ACTIVE ALERTS")
+    if not session.active:
+        wrapped("No active alerts" if not session.unknown else "No verified active alerts",
+                "green" if not session.unknown else "yellow")
+    if any(i["gap"] for i in session.active.values()) or any(r[3] for r in session.completed):
+        wrapped("* Span includes unverified time", "dim")
+
+    wide = inner >= 70
+    reading_width = min(20, inner - 52)
+    active_columns = (9, 23, reading_width, 14)
+    if wide and session.active:
+        table(("Severity", "Condition", "Reading", "Active elapsed"), active_columns, "dim")
+    for alert, (name, role) in ALERT_CONDITIONS.items():
+        incident = session.active.get(alert)
+        if incident is None:
+            continue
+        mark(("active", alert))
+        severity = "Critical" if role == "red" else "Warning"
+        age = alert_elapsed(session.sampled_at - incident["first"])
+        reading = incident["reading"]
+        last_active = alert in session.unknown
+        if last_active:
+            severity = ("Last crit" if role == "red" else "Last warn") if wide else severity + " (last)"
+        gap = incident["gap"]
+        if wide:
+            table((severity, name, reading, age + (" *" if gap else "")), active_columns, role)
+        else:
+            wrapped(f"{severity} | {name}", role)
+            wrapped(f"{reading} | {age}" + (" *" if gap else ""))
+        if last_active:
+            wrapped("Unverified | " + name, "yellow")
+
+    mark(("heading",))
+    if bordered:
+        content.append(colorize(GLYPHS["horizontal"] * inner, "dim"))
+    if paired_header:
+        content.append(two_sides(colorize("RECENT HISTORY", "bold_cyan"),
+                                 colorize("This session | newest first", "dim")))
+        if roomy:
+            content.append("")
+    else:
+        title("RECENT HISTORY")
+        wrapped("This session | newest first", "dim")
+    if not session.completed:
+        wrapped("No completed incidents")
+    elif wide:
+        table(("Time", "Event", "Status", "Duration"), (8, 24, 12, 14), "dim")
+    for incident in session.completed:
+        ended, alert, duration, gap = incident
+        mark(("history", incident))
+        fields = (ended.strftime("%H:%M:%S"), ALERT_CONDITIONS[alert][0], "Recovered",
+                  alert_elapsed(duration) + (" *" if gap else ""))
+        if wide:
+            table(fields, (8, 24, 12, 14), recovered=True)
+        else:
+            wrapped(f"{fields[0]} | {fields[1]}")
+            wrapped(f"{fields[2]} | {fields[3]}", recovered=True)
+
+    available = height - len(chrome) - (2 if bordered else 0)
+    if available >= 2:
+        available -= 1
+        show_range = True
+    else:
+        show_range = False
+    offset = session.offset
+    if session.scroll_anchor is not None:
+        anchor, delta = session.scroll_anchor
+        for index, (start, key) in enumerate(anchors):
+            if key == anchor:
+                end = anchors[index + 1][0] if index + 1 < len(anchors) else len(content)
+                offset = min(start + delta, end - 1)
+                break
+    offset += session.scroll_delta
+    session.scroll_delta = 0
+    session.offset = min(max(0, offset), max(0, len(content) - available))
+    start, key = next((start, key) for start, key in reversed(anchors) if start <= session.offset)
+    session.scroll_anchor = (key, session.offset - start)
+    page = content[session.offset:session.offset + available]
+    body = chrome + page
+    if show_range:
+        body.extend([""] * (available - len(page)))
+        position = f"{session.offset + 1}-{session.offset + len(page)}/{len(content)}"
+        body.append(colorize(truncate_display(position + " | j/k scroll", inner), "dim"))
+    if not bordered:
+        return "\n".join(body)
+    lines.extend(panel_line(text, width) for text in body)
+    lines.append(bottom)
+    return "\n".join(lines)
+
+
 def log_alert_events(state, active_alerts):
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     new_alerts = [a for a in active_alerts if a not in state.active_alerts]
@@ -2922,6 +3456,9 @@ def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None)
     width = min(max(2, terminal_width - 2), max_width)
     bar_width = choose_bar_width(width, compact, view.get("bar_profile", "normal"))
     effective_view = view.copy()
+    pair_doctor_rows = (
+        view.get("mode") == "doctor" and state._doctor_processes and terminal_width >= 72
+    )
 
     if width < 72:
         effective_view["show_cores"] = False
@@ -3029,55 +3566,30 @@ def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None)
     if effective_view["show_net_details"]:
         lines.append(metric_row("Sent", f"{metrics['network_sent_per_sec']:.2f}", "KiB/s", color="white", width=width))
         lines.append(metric_row("Received", f"{metrics['network_recv_per_sec']:.2f}", "KiB/s", color="white", width=width))
-    lines.append(metric_row("Net Total", f"{metrics['network_sent_per_sec'] + metrics['network_recv_per_sec']:.2f}", "KiB/s", color="white", width=width))
+    net_total = f"{metrics['network_sent_per_sec'] + metrics['network_recv_per_sec']:.2f}"
     if view.get("mode") == "doctor":
         net_trend = sparkline(list(state.history["net"]), width=max(8, min(16, width - 24)))
-        lines.append(key_value_line("Net Trend", net_trend, width))
+        network_pair = None
+        if pair_doctor_rows:
+            total = f"{'Net Total':<14}{colorize(f'{net_total:>10}', 'white')} KiB/s"
+            network_pair = doctor_pair(total, f"{'Net Trend':<14}{net_trend}", 34, width)
+        if network_pair is not None:
+            lines.append(network_pair)
+        else:
+            lines.append(metric_row("Net Total", net_total, "KiB/s", color="white", width=width))
+            lines.append(key_value_line("Net Trend", net_trend, width))
+    else:
+        lines.append(metric_row("Net Total", net_total, "KiB/s", color="white", width=width))
 
     if metrics["hailo_available"]:
         lines.append(divider(width))
         lines.append(section_title("NPU / AI HAT", width))
-        nnc_badge = status_badge(metrics["hailo_nnc_util"], 70, 90)
-        lines.append(metric_row(
-            "NNC Load",
-            f"{metrics['hailo_nnc_util']:.1f}",
-            "%",
-            bar=percent_bar(metrics["hailo_nnc_util"], bar_width, 70, 90),
-            badge=nnc_badge,
-            color=nnc_badge[1],
-            width=width,
-        ))
-        if metrics["hailo_temp_c"] is not None:
-            npu_temp_badge = status_badge(metrics["hailo_temp_c"], HAILO_TEMP_WARNING, HAILO_TEMP_CRITICAL)
-            lines.append(metric_row(
-                "NPU Temp",
-                f"{metrics['hailo_temp_c']:.1f}",
-                GLYPHS["temperature_unit"],
-                badge=npu_temp_badge,
-                color=npu_temp_badge[1],
-                width=width,
-            ))
-        if metrics["hailo_ram_used_mb"] is not None:
-            ram_label = f"{metrics['hailo_ram_used_mb']} / {metrics['hailo_ram_total_mb']} MB"
-            lines.append(metric_row(
-                "NPU RAM",
-                ram_label,
-                f"({metrics['hailo_ram_util']:.1f}%)",
-                color="white",
-                width=width,
-            ))
-        lines.append(metric_row(
-            "NPU CPU",
-            f"{metrics['hailo_cpu_util']:.1f}",
-            "%",
-            color="white",
-            width=width,
-        ))
+        render_hailo_rows(lines, metrics, width, bar_width, pair_doctor_rows)
 
     lines.append(divider(width))
     lines.append(section_title("POWER / HEALTH", width))
     if effective_view["show_power_details"] is True:
-        render_power_rows(lines, metrics, state, width)
+        render_power_rows(lines, metrics, state, width, bar_width if pair_doctor_rows else None)
     elif effective_view["show_power_details"] == "warning_only" and has_power_warning(metrics["throttle"], state.throttle_occurred_latch):
         render_power_rows(lines, metrics, state, width)
 
@@ -3126,7 +3638,8 @@ def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None)
             width=width,
         ))
     if view.get("mode") == "doctor":
-        refresh_package_update_status(state)
+        if not metrics.get("_cached_redraw"):
+            refresh_package_update_status(state)
         metrics["updates_status"] = state.updates_status
         metrics["update_count"] = state.update_count
         lines.append(divider(width))
@@ -3545,6 +4058,30 @@ def main():
     renderer = TerminalRenderer(view["mode"])
     state._doctor_processes = view["mode"] == "doctor" and not args.once and renderer.enabled
 
+    interactive = not args.once and renderer.enabled and renderer.input_enabled
+    session = state.alert_session = AlertSession() if interactive else None
+    if session is not None:
+        renderer.alerts_shortcut = True
+
+    def show_current(size, cached_frame=None):
+        if session.visible:
+            frame = render_alerts(session, view, size)
+        elif cached_frame is not None:
+            frame = cached_frame
+        else:
+            cached = dict(metrics, _alerts_shortcut=True, _cached_redraw=True)
+            frame = render_dashboard(cached, state, view, args.refresh, terminal_size=size)
+        renderer.render(frame, size, metrics["active_alerts"], state.repo_check_monitor)
+
+    def handle_key(key):
+        if key != "a" and not session.visible:
+            return
+        size = live_terminal_size()
+        if key in ("c", "y") and size[0] < 3:
+            return  # A confirmation needs enough room to show y/n.
+        if session.handle_key(key):
+            show_current(size, dashboard_frame if size == terminal_size else None)
+
     state.pi_monitor.wait_ready()
     state.hailo_monitor.wait_ready()
     first_core_loads = psutil.cpu_percent(interval=0.1, percpu=True)
@@ -3560,25 +4097,38 @@ def main():
                 log_alert_events(state, metrics["active_alerts"])
             state.active_alerts = metrics["active_alerts"]
             terminal_size = live_terminal_size() if renderer.enabled and not args.once else None
-            frame = render_dashboard(
-                metrics,
-                state,
-                view=view,
-                refresh_interval=args.refresh,
-                terminal_size=terminal_size,
-            )
+            if session is not None:
+                session.update(metrics, state.disk_write_verified)
+            if session is not None and session.visible:
+                if view["mode"] == "doctor":
+                    refresh_package_update_status(state)
+                dashboard_frame = None
+            else:
+                dashboard_frame = render_dashboard(
+                    dict(metrics, _alerts_shortcut=True) if session else metrics,
+                    state,
+                    view=view,
+                    refresh_interval=args.refresh,
+                    terminal_size=terminal_size,
+                )
 
             if args.once:
-                print(frame)
+                print(dashboard_frame)
                 if args.export:
                     export_snapshot(metrics, args.export, args.output)
+            elif session is not None:
+                show_current(terminal_size, dashboard_frame)
             else:
-                renderer.render(frame, terminal_size, metrics["active_alerts"], state.repo_check_monitor)
+                renderer.render(dashboard_frame, terminal_size, metrics["active_alerts"], state.repo_check_monitor)
 
             if args.once:
                 break
 
-            if not renderer.wait_for_next_frame(args.refresh):
+            if session is not None:
+                keep_running = renderer.wait_for_next_frame(args.refresh, handle_key)
+            else:
+                keep_running = renderer.wait_for_next_frame(args.refresh)
+            if not keep_running:
                 break
 
     finally:

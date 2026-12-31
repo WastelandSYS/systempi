@@ -19,6 +19,7 @@ Real-time Raspberry Pi system monitoring dashboard for Linux terminals with live
 - Dynamic "Health Why" explainability diagnostics
 - Model-aware thermal thresholds and health scoring for multiple Raspberry Pi generations
 - Historical mini-graphs for health and temperature, with expanded CPU, RAM, and network trends in Doctor mode
+- Interactive Alerts view in all four dashboard variations, with active conditions and recent session history
 - Persistent alert event logging with watch/history support
 - Lightweight active alert detection for CPU, RAM, disk, temperature, and Pi power/throttle events
 - Raspberry Pi hardware intelligence with model/arch/RAM/top-process insight rows
@@ -28,7 +29,7 @@ Real-time Raspberry Pi system monitoring dashboard for Linux terminals with live
 - 15 built-in themes including matrix, wasteland, ocean, raspberrypi, mono, amber, crt, vaulttec, synthwave, ice, biohazard, and more
 - 4 dashboard variations: Balanced, Compact, Minimal, and Doctor
 - Responsive low-flicker partial terminal redraw renderer with dynamic terminal resizing
-- Keyboard shortcuts including `q` for instant dashboard exit
+- Keyboard shortcuts including `a` to toggle Alerts and `q` for instant dashboard exit
 - Adaptive dashboard scaling based on terminal width
 - Live per-core CPU visualization, disk I/O rates, network throughput, load average, and uptime
 
@@ -58,7 +59,7 @@ systempi --variation balanced --theme raspberrypi
 ##### Note: `--variant` and `--var` may also be used as aliases for `--variation`.
 
 <p align="center">
-<img width="689" height="585" alt="SystempiBalancedRaspberrypi~" src="screenshots/SystemPi-BalancedRaspberrypi.png" />
+<img width="681" height="588" alt="SystempiBalancedRaspberrypi~" src="screenshots/SystemPi-BalancedRaspberrypi.png" />
 </p>
 
 ---
@@ -70,7 +71,7 @@ systempi --variation doctor --repo-check --theme vaulttec
 ```
 
 <p align="center">
-<img width="697" height="924" alt="SystempiDoctorVaulttec~" src="screenshots/SystemPi-DoctorVaulttec.png" />
+<img width="681" height="876" alt="SystempiDoctorVaulttec~" src="screenshots/SystemPi-DoctorVaulttec.png" />
 </p>
 
 ---
@@ -82,7 +83,7 @@ systempi --variation compact --theme crt
 ```
 
 <p align="center">
-<img width="625" height="329" alt="SystempiCompactCRT~" src="screenshots/SystemPi-CompactCRT.png" />
+<img width="617" height="333" alt="SystempiCompactCRT~" src="screenshots/SystemPi-CompactCRT.png" />
 </p>
 
 ---
@@ -94,7 +95,19 @@ systempi --variation minimal --theme ice
 ```
 
 <p align="center">
-<img width="611" height="278" alt="SystempiMinimalICE~" src="screenshots/SystemPi-MinimalICE.png" />
+<img width="601" height="282" alt="SystempiMinimalICE~" src="screenshots/SystemPi-MinimalICE.png" />
+</p>
+
+---
+
+## Alerts View — Active Alerts & Recent History
+
+Press `a` in any live dashboard to open Alerts, and press `a` again to return. Active alerts and recovered incidents use the current theme's status colors.
+
+Shown in the Synthwave theme with an active high-CPU warning and recent recovered incidents.
+
+<p align="center">
+<img width="681" height="516" alt="SystemPi Alerts View" src="screenshots/SystemPi-Alerts.png" />
 </p>
 
 ---
@@ -108,7 +121,7 @@ systempi --variation balanced --theme wasteland
 Shown during a short four-core CPU stress test.
 
 <p align="center">
-<img width="698" height="585" alt="SystempiBalancedWasteland~" src="screenshots/SystemPi-BalancedWastelandStressed.png" />
+<img width="641" height="587" alt="SystempiBalancedWasteland~" src="screenshots/SystemPi-BalancedWastelandStressed.png" />
 </p>
 
 ---
@@ -122,7 +135,7 @@ systempi --variation doctor --repo-check --theme biohazard
 Shown during a short four-core CPU stress test.
 
 <p align="center">
-<img width="697" height="924" alt="SystempiDoctorBiohazard~" src="screenshots/SystemPi-DoctorBiohazard.png" />
+<img width="681" height="877" alt="SystempiDoctorBiohazard~" src="screenshots/SystemPi-DoctorBiohazard.png" />
 </p>
 
 ---
@@ -134,7 +147,7 @@ systempi --variation balanced --theme ocean
 ```
 
 <p align="center">
-<img width="697" height="584" alt="SystempiBalancedOcean~" src="screenshots/SystemPi-BalancedOcean.png" />
+<img width="641" height="587" alt="SystempiBalancedOcean~" src="screenshots/SystemPi-BalancedOcean.png" />
 </p>
 
 ---
@@ -146,7 +159,7 @@ systempi --variation doctor --repo-check --theme synthwave
 ```
 
 <p align="center">
-<img width="689" height="925" alt="SystempiDoctorSynthwave~" src="screenshots/SystemPi-DoctorSynthwave.png" />
+<img width="681" height="876" alt="SystempiDoctorSynthwave~" src="screenshots/SystemPi-DoctorSynthwave.png" />
 </p>
 
 ---
@@ -200,7 +213,7 @@ Default launch:
 systempi
 ```
 
-Press `q` at any time to exit the live dashboard.
+Press `q` at any time to exit the live dashboard. Press `a` to switch between the dashboard and Alerts in any of the four interactive variations.
 
 One-shot snapshot mode (render once and exit):
 
@@ -240,6 +253,8 @@ systempi --variation doctor --repo-check
 
 Live interactive Doctor shows separate top CPU and RAM process lists (up to five each, depending on terminal size). CPU 100% represents one logical CPU core; RAM percentages represent system memory usage. Process rankings refresh every five seconds, with unavailable or stale samples labelled. Cooling, power, storage and alert assessments use the active theme’s health colors.
 
+The live Doctor layout pairs compatible network, power and optional AI HAT rows when space permits, retaining stacked rows in narrower terminals.
+
 Doctor mode refreshes its normal `Updates` count when local package state changes. The count still comes from `apt list --upgradable`; SystemPi only uses package-state changes as a trigger to ask APT again. This requires no sudo/root access and does not install, remove, or upgrade packages.
 
 `--repo-check` is opt-in and only valid with Doctor mode. It contacts the APT repositories already configured on the machine, stores isolated user-owned metadata under ~/.cache/systempi/apt/, and refreshes asynchronously every three hours without modifying the system APT cache.
@@ -252,6 +267,14 @@ Once + export snapshot:
 systempi --once --export text --output report.txt
 systempi --once --export json --output report.json
 ```
+
+Interactive Alerts:
+
+- Press `a` to open Alerts or return to the dashboard.
+- Use Up/Down or `j`/`k` to scroll.
+- Press `c`, then `y` to clear completed history, or `n` to cancel. Active alerts are not cleared.
+
+Alerts tracks current conditions and the latest 100 completed incidents during the running session. Monitoring continues while the Alerts view is open; missing measurements are marked as unverified rather than treated as healthy. Session history resets when SystemPi exits. Persistent event logging below is separate and remains optional.
 
 Live alert event logging with watch/history support:
 
