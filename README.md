@@ -59,7 +59,7 @@ systempi --variation balanced --theme raspberrypi
 ##### Note: `--variant` and `--var` may also be used as aliases for `--variation`.
 
 <p align="center">
-<img width="681" height="588" alt="SystempiBalancedRaspberrypi~" src="screenshots/SystemPi-BalancedRaspberrypi.png" />
+<img width="721" height="619" alt="SystempiBalancedRaspberrypi~" src="screenshots/SystemPi-BalancedRaspberrypi.png" />
 </p>
 
 ---
