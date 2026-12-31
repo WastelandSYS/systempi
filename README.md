@@ -18,11 +18,13 @@ Real-time Raspberry Pi system monitoring dashboard for Linux terminals with live
 - Dynamic system health, storage health, and stability scoring
 - Dynamic "Health Why" explainability diagnostics
 - Model-aware thermal thresholds and health scoring for multiple Raspberry Pi generations
-- Historical mini-graphs for health and temperature, with expanded CPU, RAM, and network trends in Doctor mode
+- Historical mini-graphs for health and temperature, with network trends in live Balanced and Doctor modes and expanded CPU and RAM trends in Doctor mode
+- Live Balanced and Doctor root filesystem free-space monitoring
 - Interactive Alerts view in all four dashboard variations, with active conditions and recent session history
 - Persistent alert event logging with watch/history support
 - Lightweight active alert detection for CPU, RAM, disk, temperature, and Pi power/throttle events
 - Raspberry Pi hardware intelligence with model/arch/RAM/top-process insight rows
+- Live Balanced mode with independent top CPU and RAM process leaders, five-second sampling, and a compact power and health layout
 - Live Doctor mode with independent top-five CPU and RAM process rankings, PIDs, five-second sampling, and theme-aware health status colors
 - Doctor mode package update monitoring with responsive local APT state checks and optional repository freshness checks
 - Optional Raspberry Pi AI Hat+ / AI Hat+2 Hailo telemetry monitoring with NPU load, temperature, memory, and utilization metrics
@@ -39,7 +41,7 @@ Real-time Raspberry Pi system monitoring dashboard for Linux terminals with live
 
 | Mode | Purpose |
 |------|----------|
-| Balanced | Full monitoring dashboard |
+| Balanced | Full monitoring dashboard with CPU and RAM process leaders |
 | Compact | Smaller terminal optimized |
 | Minimal | Essential-only clean mode |
 | Doctor | Diagnostic, process-ranking, alert, and update-monitoring mode |
@@ -59,7 +61,7 @@ systempi --variation balanced --theme raspberrypi
 ##### Note: `--variant` and `--var` may also be used as aliases for `--variation`.
 
 <p align="center">
-<img width="721" height="619" alt="SystempiBalancedRaspberrypi~" src="screenshots/SystemPi-BalancedRaspberrypi.png" />
+<img width="784" height="656" alt="SystempiBalancedRaspberrypi~" src="screenshots/SystemPi-BalancedRaspberrypi.png" />
 </p>
 
 ---
@@ -71,7 +73,7 @@ systempi --variation doctor --repo-check --theme vaulttec
 ```
 
 <p align="center">
-<img width="681" height="876" alt="SystempiDoctorVaulttec~" src="screenshots/SystemPi-DoctorVaulttec.png" />
+<img width="775" height="946" alt="SystempiDoctorVaulttec~" src="screenshots/SystemPi-DoctorVaulttec.png" />
 </p>
 
 ---
@@ -83,7 +85,7 @@ systempi --variation compact --theme crt
 ```
 
 <p align="center">
-<img width="617" height="333" alt="SystempiCompactCRT~" src="screenshots/SystemPi-CompactCRT.png" />
+<img width="684" height="350" alt="SystempiCompactCRT~" src="screenshots/SystemPi-CompactCRT.png" />
 </p>
 
 ---
@@ -95,7 +97,7 @@ systempi --variation minimal --theme ice
 ```
 
 <p align="center">
-<img width="601" height="282" alt="SystempiMinimalICE~" src="screenshots/SystemPi-MinimalICE.png" />
+<img width="675" height="296" alt="SystempiMinimalICE~" src="screenshots/SystemPi-MinimalICE.png" />
 </p>
 
 ---
@@ -107,7 +109,7 @@ Press `a` in any live dashboard to open Alerts, and press `a` again to return. A
 Shown in the Synthwave theme with an active high-CPU warning and recent recovered incidents.
 
 <p align="center">
-<img width="681" height="516" alt="SystemPi Alerts View" src="screenshots/SystemPi-Alerts.png" />
+<img width="730" height="567" alt="SystemPi Alerts View" src="screenshots/SystemPi-Alerts.png" />
 </p>
 
 ---
@@ -121,7 +123,7 @@ systempi --variation balanced --theme wasteland
 Shown during a short four-core CPU stress test.
 
 <p align="center">
-<img width="641" height="587" alt="SystempiBalancedWasteland~" src="screenshots/SystemPi-BalancedWastelandStressed.png" />
+<img width="774" height="655" alt="SystempiBalancedWasteland~" src="screenshots/SystemPi-BalancedWastelandStressed.png" />
 </p>
 
 ---
@@ -135,7 +137,7 @@ systempi --variation doctor --repo-check --theme biohazard
 Shown during a short four-core CPU stress test.
 
 <p align="center">
-<img width="681" height="877" alt="SystempiDoctorBiohazard~" src="screenshots/SystemPi-DoctorBiohazard.png" />
+<img width="775" height="943" alt="SystempiDoctorBiohazard~" src="screenshots/SystemPi-DoctorBiohazard.png" />
 </p>
 
 ---
@@ -147,7 +149,7 @@ systempi --variation balanced --theme ocean
 ```
 
 <p align="center">
-<img width="641" height="587" alt="SystempiBalancedOcean~" src="screenshots/SystemPi-BalancedOcean.png" />
+<img width="775" height="656" alt="SystempiBalancedOcean~" src="screenshots/SystemPi-BalancedOcean.png" />
 </p>
 
 ---
@@ -159,7 +161,7 @@ systempi --variation doctor --repo-check --theme synthwave
 ```
 
 <p align="center">
-<img width="681" height="876" alt="SystempiDoctorSynthwave~" src="screenshots/SystemPi-DoctorSynthwave.png" />
+<img width="775" height="945" alt="SystempiDoctorSynthwave~" src="screenshots/SystemPi-DoctorSynthwave.png" />
 </p>
 
 ---
@@ -238,6 +240,10 @@ Balanced mode:
 ```bash
 systempi --variation balanced
 ```
+
+Live interactive Balanced shows the leading CPU process and leading RAM process independently, with RAM measured in MiB and CPU 100% representing one logical core. Both rankings refresh every five seconds. The network trend sits beside Net Total, and compatible power flags share rows when space permits.
+
+Disk Free in live Balanced and Doctor reports available space on the root filesystem (`/`) in GiB, using the same sample as Disk Usage.
 
 Doctor mode (diagnostic-focused):
 

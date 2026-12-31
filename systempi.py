@@ -36,7 +36,7 @@ from pathlib import Path
 import psutil
 
 # Constants
-SYSTEMPI_VERSION = "2.4.0"
+SYSTEMPI_VERSION = "2.5.0"
 # Fallback thermal thresholds used when no model-specific profile is available.
 TEMP_WARNING = 60
 TEMP_CRITICAL = 75
@@ -323,6 +323,11 @@ class SystemState:
         self.last_top_mem_process = "N/A"
         self.last_process_check = 0
         self._doctor_processes = False
+        self._balanced_live = False
+        self._balanced_disk_free = None
+        self._balanced_leaders = ((None, "N/A"), (None, "N/A"))
+        self._balanced_cpu_primed = False
+        self._balanced_sample_failed = False
         self._process_attempt_at = None
         self._process_sample_at = None
         self._process_sample_failed = False
@@ -2398,6 +2403,8 @@ def choose_bar_width(width, compact, profile):
         preferred = 19 if compact else 19
     elif profile == "long":
         preferred = 20 if compact else 32
+    elif profile == "doctor_live":
+        preferred = 16 if compact else 30
     else:
         preferred = 16 if compact else 28
 
@@ -3441,10 +3448,68 @@ def render_compact_dashboard(lines, metrics, state, width, bar_width):
     lines.append(render_health_why_line(health_why_with_limit(metrics["health_why"], 2), width))
     lines.append(key_value_line(colorize("Profile ", "dim"), colorize("Compact monitoring", "dim"), width))
 
+def balanced_rate(value):
+    """Keep live Balanced rate fields at ten numeric cells, with explicit units."""
+    if not valid_process_percent(value):
+        return "N/A", ""
+    units = ("KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s", "EiB/s")
+    for unit in units:
+        text = f"{value:.2f}"
+        if len(text) <= 10:
+            return text, unit
+        if unit != units[-1]:
+            value /= 1024
+    return f"{value:.2e}", units[-1]
+
+
+def render_balanced_processes(lines, state, width, bar_width):
+    lines.append(divider(width))
+    lines.append(section_title("TOP PROCESSES", width))
+    cpu, ram = state._balanced_leaders
+
+    def cell(label, reading, columns, stacked=False):
+        name, value = reading
+        if state._balanced_sample_failed and value not in ("N/A", "Warming up"):
+            name, value = None, "STALE"
+        prefix = f"{label:<4}"
+        styled_prefix = colorize(label, "bold_cyan") + " " * (len(prefix) - len(label))
+        if name is None:
+            return styled_prefix + value
+
+        value_width = 8 if label == "CPU" else 11
+        name_width = columns - len(prefix) - 1 - value_width
+        if len(value) > value_width or name_width < 2:
+            if not stacked:
+                return None
+            numeric = styled_prefix + colorize(value, "green")
+            if len(strip_ansi(numeric)) + len(" (name omitted)") <= width - 2:
+                return numeric + " (name omitted)"
+            return numeric
+        safe = process_name_for_display(name, name_width)
+        reading_text = colorize(f"{value:>{value_width}}", "green")
+        return f"{styled_prefix}{reading_text} {safe:<{name_width}}"
+
+    if bar_width >= 24:
+        left = cell("CPU", cpu, 29)
+        right = cell("RAM", ram, bar_width)
+        if left is not None and right is not None:
+            pair = doctor_pair(left, right, 34, width)
+            if pair is not None:
+                lines.append(pair)
+                return
+
+    for label, reading in (("CPU", cpu), ("RAM", ram)):
+        content = cell(label, reading, min(32, width - 2), stacked=True)
+        if len(strip_ansi(content)) > width - 2:
+            content = f"{label} Resize" if width >= 12 else label
+        lines.append(panel_line(truncate_display(content, width - 2), width))
+
+
 def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None):
+    balanced_live = view.get("mode") == "balanced" and getattr(state, "_balanced_live", False)
     if terminal_size is None:
-        terminal_size = (live_terminal_size() if view.get("mode") == "doctor" and state._doctor_processes
-                         else shutil.get_terminal_size((88, 24)))
+        live = balanced_live or (view.get("mode") == "doctor" and state._doctor_processes)
+        terminal_size = live_terminal_size() if live else shutil.get_terminal_size((88, 24))
     terminal_width, terminal_height = terminal_size
     compact = view["compact"] or terminal_width < 72
     if view.get("mode") == "minimal":
@@ -3454,7 +3519,10 @@ def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None)
     else:
         max_width = 86
     width = min(max(2, terminal_width - 2), max_width)
-    bar_width = choose_bar_width(width, compact, view.get("bar_profile", "normal"))
+    bar_profile = "long" if balanced_live else view.get("bar_profile", "normal")
+    if view.get("mode") == "doctor" and state._doctor_processes:
+        bar_profile = "doctor_live"
+    bar_width = choose_bar_width(width, compact, bar_profile)
     effective_view = view.copy()
     pair_doctor_rows = (
         view.get("mode") == "doctor" and state._doctor_processes and terminal_width >= 72
@@ -3499,6 +3567,7 @@ def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None)
             "CPU Temp",
             f"{metrics['temperature']:.1f}",
             GLYPHS["temperature_unit"],
+            bar=" " * bar_width if balanced_live and terminal_width >= 72 else None,
             badge=temp_badge,
             color=temp_badge[1],
             width=width,
@@ -3556,40 +3625,66 @@ def render_dashboard(metrics, state, view, refresh_interval, terminal_size=None)
         color=disk_badge[1],
         width=width,
     ))
+    if balanced_live or (view.get("mode") == "doctor" and state._doctor_processes):
+        free = state._balanced_disk_free
+        free_value, unit = "N/A", ""
+        if free is not None:
+            gib = free / 1024**3
+            free_value = f"{gib:.1f}" if gib < 1_000_000 else f"{gib:.4g}"
+            unit = "GiB"
+        if 21 + max(10, len(free_value)) <= width - 4:
+            lines.append(metric_row("Disk Free", free_value, unit,
+                                    color=disk_badge[1] if free is not None else None, width=width))
+        else:
+            free_text = f"{free_value} {unit}".rstrip()
+            if len(free_text) + 10 > width - 4:
+                free_text = "Resize"
+            lines.append(key_value_line("Disk Free", free_text, width, label_width=10))
+    def rate_row(label, value, color):
+        text, unit = balanced_rate(value) if balanced_live else (f"{value:.2f}", "KiB/s")
+        return metric_row(label, text, unit, color=color, width=width)
+
     if effective_view["show_io_details"]:
-        lines.append(metric_row("Disk Read", f"{metrics['disk_read_per_sec']:.2f}", "KiB/s", color="magenta", width=width))
-        lines.append(metric_row("Disk Write", f"{metrics['disk_write_per_sec']:.2f}", "KiB/s", color="magenta", width=width))
+        lines.append(rate_row("Disk Read", metrics["disk_read_per_sec"], "magenta"))
+        lines.append(rate_row("Disk Write", metrics["disk_write_per_sec"], "magenta"))
 
     lines.append(divider(width))
     net_title = "NETWORK" if view.get("mode") != "compact" else "COMPACT NETWORK"
     lines.append(section_title(net_title, width))
     if effective_view["show_net_details"]:
-        lines.append(metric_row("Sent", f"{metrics['network_sent_per_sec']:.2f}", "KiB/s", color="white", width=width))
-        lines.append(metric_row("Received", f"{metrics['network_recv_per_sec']:.2f}", "KiB/s", color="white", width=width))
-    net_total = f"{metrics['network_sent_per_sec'] + metrics['network_recv_per_sec']:.2f}"
-    if view.get("mode") == "doctor":
-        net_trend = sparkline(list(state.history["net"]), width=max(8, min(16, width - 24)))
+        lines.append(rate_row("Sent", metrics["network_sent_per_sec"], "white"))
+        lines.append(rate_row("Received", metrics["network_recv_per_sec"], "white"))
+    total_rate = metrics["network_sent_per_sec"] + metrics["network_recv_per_sec"]
+    net_total, net_unit = balanced_rate(total_rate) if balanced_live else (f"{total_rate:.2f}", "KiB/s")
+    if view.get("mode") == "doctor" or balanced_live:
+        trend_width = (bar_width if balanced_live
+                       else max(8, min(16, width - 24)))
+        net_trend = sparkline(list(state.history["net"]), width=trend_width)
         network_pair = None
-        if pair_doctor_rows:
-            total = f"{'Net Total':<14}{colorize(f'{net_total:>10}', 'white')} KiB/s"
-            network_pair = doctor_pair(total, f"{'Net Trend':<14}{net_trend}", 34, width)
+        if pair_doctor_rows or (balanced_live and terminal_width >= 72):
+            total = f"{'Net Total':<14}{colorize(f'{net_total:>10}', 'white')} {net_unit}".rstrip()
+            right = net_trend if balanced_live else f"{'Net Trend':<14}{net_trend}"
+            network_pair = doctor_pair(total, right, 34, width)
         if network_pair is not None:
             lines.append(network_pair)
         else:
-            lines.append(metric_row("Net Total", net_total, "KiB/s", color="white", width=width))
+            lines.append(metric_row("Net Total", net_total, net_unit, color="white", width=width))
             lines.append(key_value_line("Net Trend", net_trend, width))
     else:
-        lines.append(metric_row("Net Total", net_total, "KiB/s", color="white", width=width))
+        lines.append(metric_row("Net Total", net_total, net_unit, color="white", width=width))
 
     if metrics["hailo_available"]:
         lines.append(divider(width))
         lines.append(section_title("NPU / AI HAT", width))
         render_hailo_rows(lines, metrics, width, bar_width, pair_doctor_rows)
 
+    if balanced_live:
+        render_balanced_processes(lines, state, width, bar_width)
     lines.append(divider(width))
     lines.append(section_title("POWER / HEALTH", width))
     if effective_view["show_power_details"] is True:
-        render_power_rows(lines, metrics, state, width, bar_width if pair_doctor_rows else None)
+        pair_power = pair_doctor_rows or (balanced_live and terminal_width >= 72)
+        render_power_rows(lines, metrics, state, width, bar_width if pair_power else None)
     elif effective_view["show_power_details"] == "warning_only" and has_power_warning(metrics["throttle"], state.throttle_occurred_latch):
         render_power_rows(lines, metrics, state, width)
 
@@ -3822,7 +3917,12 @@ def collect_metrics(state, boot_time, core_loads=None):
         cpu_load = sum(core_loads) / len(core_loads)
     else:
         cpu_load = 0.0
-    disk_usage = psutil.disk_usage('/').percent  # Monitor root disk usage
+    root_disk = psutil.disk_usage('/')  # Monitor root disk usage
+    disk_usage = root_disk.percent
+    balanced_live = getattr(state, "_balanced_live", False)
+    if balanced_live or state._doctor_processes:
+        free = getattr(root_disk, "free", None)
+        state._balanced_disk_free = free if valid_process_percent(free) else None
     disk_read_per_sec, disk_write_per_sec = get_disk_io(state)
     network_sent_per_sec, network_recv_per_sec = get_network_usage(state)
     system_load_avg = get_system_load_average()
@@ -3881,10 +3981,33 @@ def collect_metrics(state, boot_time, core_loads=None):
         try:
             mem_procs = []
             cpu_procs = []
-            for proc in psutil.process_iter(["name", "memory_percent", "cpu_percent"]):
-                name = proc.info.get("name") or "unknown"
-                mem_procs.append((name, proc.info.get("memory_percent") or 0.0))
-                cpu = proc.info.get("cpu_percent")
+            attributes = ["name", "memory_percent", "cpu_percent"]
+            if balanced_live:
+                # psutil shares the RSS read with memory_percent within
+                # process_iter's existing oneshot context.
+                attributes.append("memory_info")
+                cpu_measured = False
+                cpu_leader = ram_leader = None
+            for proc in psutil.process_iter(attributes):
+                info = proc.info
+                name = info.get("name") or "unknown"
+                mem = info.get("memory_percent") or 0.0
+                cpu = info.get("cpu_percent")
+                if balanced_live:
+                    if not isinstance(name, str):
+                        name = "unknown"
+                    if not valid_process_percent(mem, 100):
+                        mem = 0.0
+                    if valid_process_percent(cpu):
+                        cpu_measured = True
+                        if cpu > 0 and (cpu_leader is None or cpu > cpu_leader[1]):
+                            cpu_leader = (name, cpu)
+                    else:
+                        cpu = None
+                    rss = getattr(info.get("memory_info"), "rss", None)
+                    if valid_process_percent(rss) and (ram_leader is None or rss > ram_leader[1]):
+                        ram_leader = (name, rss)
+                mem_procs.append((name, mem))
                 if cpu and cpu > 0:
                     cpu_procs.append((name, cpu))
             mem_winner = (legacy_process_winner(*max(mem_procs, key=lambda x: x[1]))
@@ -3892,8 +4015,26 @@ def collect_metrics(state, boot_time, core_loads=None):
             cpu_winner = (legacy_process_winner(*max(cpu_procs, key=lambda x: x[1]))
                           if cpu_procs else "N/A")
             top_mem_process, top_cpu_process = mem_winner, cpu_winner
+            if balanced_live:
+                if not cpu_measured:
+                    cpu_result = (None, "N/A")
+                elif not state._balanced_cpu_primed:
+                    cpu_result = (None, "Warming up")
+                elif cpu_leader is None:
+                    cpu_result = (None, "No measured load")
+                else:
+                    cpu_result = (cpu_leader[0], process_percent_text(cpu_leader[1]))
+                ram_result = (None, "N/A")
+                if ram_leader is not None:
+                    mib = ram_leader[1] / 1024**2
+                    value = f"{mib:.1f}" if mib == 0 or 0.1 <= mib < 1_000_000 else f"{mib:.4g}"
+                    ram_result = (ram_leader[0], f"{value} MiB")
+                state._balanced_leaders = (cpu_result, ram_result)
+                state._balanced_cpu_primed |= cpu_measured
+                state._balanced_sample_failed = False
         except Exception:
-            pass
+            if balanced_live:
+                state._balanced_sample_failed = True
         state.last_top_cpu_process = top_cpu_process
         state.last_top_mem_process = top_mem_process
         state.last_process_check = now
@@ -4057,6 +4198,7 @@ def main():
 
     renderer = TerminalRenderer(view["mode"])
     state._doctor_processes = view["mode"] == "doctor" and not args.once and renderer.enabled
+    state._balanced_live = view["mode"] == "balanced" and not args.once and renderer.enabled
 
     interactive = not args.once and renderer.enabled and renderer.input_enabled
     session = state.alert_session = AlertSession() if interactive else None
